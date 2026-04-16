@@ -1,6 +1,7 @@
 use crate::models::{BookshelfItem, Credentials, SavedAccount};
-use crate::storage::{BootstrapData, build_bootstrap_data, save_credentials};
+use crate::storage::{BootstrapData, build_bootstrap_data, save_credentials, save_download_dir};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -15,7 +16,18 @@ pub enum AppCommand {
     Login(Credentials),
     LoginSaved,
     Logout,
+    DownloadSelectedBook {
+        credentials: Credentials,
+        book: BookshelfItem,
+        output_dir: PathBuf,
+    },
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadProgressUpdate {
+    pub downloaded_pages: usize,
+    pub total_pages: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +35,8 @@ pub enum WorkerEvent {
     BootstrapLoaded(BootstrapData),
     LoginFinished(Result<Credentials, String>),
     BookshelfLoaded(Result<Vec<BookshelfItem>, String>),
+    DownloadProgress(DownloadProgressUpdate),
+    DownloadFinished(Result<PathBuf, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +100,12 @@ pub struct LoginState {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadStatusState {
+    pub downloaded_pages: usize,
+    pub total_pages: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BookshelfState {
     pub items: Vec<BookshelfItem>,
@@ -94,6 +114,14 @@ pub struct BookshelfState {
     pub search_input: TextInputState,
     pub loading: bool,
     pub error: String,
+    pub download_dir: String,
+    pub download_dir_input: TextInputState,
+    pub download_dir_editor_open: bool,
+    pub download_in_progress: bool,
+    pub active_download_title: String,
+    pub download_status: Option<DownloadStatusState>,
+    pub download_message: String,
+    pub download_message_is_error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +191,8 @@ impl AppState {
             WorkerEvent::BootstrapLoaded(payload) => self.handle_bootstrap_loaded(payload),
             WorkerEvent::LoginFinished(result) => self.handle_login_finished(result),
             WorkerEvent::BookshelfLoaded(result) => self.handle_bookshelf_loaded(result),
+            WorkerEvent::DownloadProgress(progress) => self.handle_download_progress(progress),
+            WorkerEvent::DownloadFinished(result) => self.handle_download_finished(result),
         }
     }
 
@@ -201,6 +231,9 @@ impl AppState {
         self.saved_account = payload.saved_account;
         self.saved_password = payload.saved_password;
         self.secure_storage_notice = payload.secure_storage_notice;
+        self.bookshelf.download_dir = payload.download_dir.display().to_string();
+        self.bookshelf.download_dir_input =
+            TextInputState::from(self.bookshelf.download_dir.clone());
         self.hydrate_login_form();
 
         if let Some(credentials) = self.saved_login_credentials() {
@@ -223,12 +256,13 @@ impl AppState {
                 self.saved_account = Some(credentials.saved_account());
                 self.saved_password = Some(credentials.password.clone());
                 self.active_credentials = Some(credentials.clone());
-                self.bookshelf.loading = true;
-                self.bookshelf.error.clear();
-                self.bookshelf.items.clear();
-                self.bookshelf.selected = 0;
-                self.bookshelf.search_open = false;
-                self.bookshelf.search_input = TextInputState::default();
+                let download_dir = self.bookshelf.download_dir.clone();
+                self.bookshelf = BookshelfState {
+                    loading: true,
+                    download_dir_input: TextInputState::from(download_dir.clone()),
+                    download_dir,
+                    ..BookshelfState::default()
+                };
                 self.screen = Screen::Bookshelf;
                 if let Err(error) = save_credentials(&credentials) {
                     self.app_error =
@@ -261,6 +295,33 @@ impl AppState {
                 self.bookshelf.error = error;
             }
         }
+        Vec::new()
+    }
+
+    fn handle_download_progress(&mut self, progress: DownloadProgressUpdate) -> Vec<AppCommand> {
+        self.bookshelf.download_in_progress = true;
+        self.bookshelf.download_status = Some(DownloadStatusState {
+            downloaded_pages: progress.downloaded_pages,
+            total_pages: progress.total_pages,
+        });
+        Vec::new()
+    }
+
+    fn handle_download_finished(&mut self, result: Result<PathBuf, String>) -> Vec<AppCommand> {
+        self.bookshelf.download_in_progress = false;
+        self.bookshelf.download_status = None;
+
+        match result {
+            Ok(path) => {
+                self.bookshelf.download_message = format!("Downloaded book to {}", path.display());
+                self.bookshelf.download_message_is_error = false;
+            }
+            Err(error) => {
+                self.bookshelf.download_message = error;
+                self.bookshelf.download_message_is_error = true;
+            }
+        }
+
         Vec::new()
     }
 
@@ -309,6 +370,13 @@ impl AppState {
     }
 
     fn handle_bookshelf_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        if self.bookshelf.download_dir_editor_open {
+            if is_global_quit_key(key) {
+                return vec![AppCommand::Quit];
+            }
+            return self.handle_download_dir_editor_key(key);
+        }
+
         if self.bookshelf.search_open {
             if is_global_quit_key(key) {
                 return vec![AppCommand::Quit];
@@ -320,6 +388,10 @@ impl AppState {
             return vec![AppCommand::Quit];
         }
 
+        if self.bookshelf.download_in_progress {
+            return Vec::new();
+        }
+
         if is_bookshelf_logout_key(key) {
             self.perform_logout();
             return Vec::new();
@@ -329,6 +401,17 @@ impl AppState {
             self.bookshelf.search_open = true;
             self.bookshelf.search_input.cursor = self.bookshelf.search_input.value.len();
             return Vec::new();
+        }
+
+        if key.code == KeyCode::Char('o') {
+            self.bookshelf.download_dir_editor_open = true;
+            self.bookshelf.download_dir_input =
+                TextInputState::from(self.bookshelf.download_dir.clone());
+            return Vec::new();
+        }
+
+        if key.code == KeyCode::Char('d') {
+            return self.start_selected_book_download();
         }
 
         match key.code {
@@ -366,6 +449,43 @@ impl AppState {
                     self.bookshelf.selected = 0;
                 }
             }
+        }
+        Vec::new()
+    }
+
+    fn handle_download_dir_editor_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        match key.code {
+            KeyCode::Esc => {
+                self.bookshelf.download_dir_editor_open = false;
+                self.bookshelf.download_dir_input =
+                    TextInputState::from(self.bookshelf.download_dir.clone());
+            }
+            KeyCode::Enter => {
+                let candidate = self.bookshelf.download_dir_input.value.trim();
+                if candidate.is_empty() {
+                    self.bookshelf.download_message = "Download folder is required.".to_owned();
+                    self.bookshelf.download_message_is_error = true;
+                    return Vec::new();
+                }
+
+                match save_download_dir(Path::new(candidate)) {
+                    Ok(()) => {
+                        self.bookshelf.download_dir = candidate.to_owned();
+                        self.bookshelf.download_dir_input =
+                            TextInputState::from(self.bookshelf.download_dir.clone());
+                        self.bookshelf.download_dir_editor_open = false;
+                        self.bookshelf.download_message =
+                            format!("Download folder saved: {}", self.bookshelf.download_dir);
+                        self.bookshelf.download_message_is_error = false;
+                    }
+                    Err(error) => {
+                        self.bookshelf.download_message =
+                            format!("Could not save download folder: {error}");
+                        self.bookshelf.download_message_is_error = true;
+                    }
+                }
+            }
+            _ => self.bookshelf.download_dir_input.handle_key(key),
         }
         Vec::new()
     }
@@ -408,10 +528,48 @@ impl AppState {
         vec![AppCommand::Login(credentials)]
     }
 
+    fn start_selected_book_download(&mut self) -> Vec<AppCommand> {
+        let Some(credentials) = self.active_credentials.clone() else {
+            self.bookshelf.download_message = "Log in before downloading books.".to_owned();
+            self.bookshelf.download_message_is_error = true;
+            return Vec::new();
+        };
+
+        let Some(book) = self.selected_book().cloned() else {
+            self.bookshelf.download_message = "Select a book before downloading.".to_owned();
+            self.bookshelf.download_message_is_error = true;
+            return Vec::new();
+        };
+
+        let output_dir = self.bookshelf.download_dir.trim();
+        if output_dir.is_empty() {
+            self.bookshelf.download_message = "Download folder is required.".to_owned();
+            self.bookshelf.download_message_is_error = true;
+            return Vec::new();
+        }
+
+        self.bookshelf.download_in_progress = true;
+        self.bookshelf.active_download_title = book.title.clone();
+        self.bookshelf.download_status = Some(DownloadStatusState::default());
+        self.bookshelf.download_message = format!("Starting download for {}", book.title);
+        self.bookshelf.download_message_is_error = false;
+
+        vec![AppCommand::DownloadSelectedBook {
+            credentials,
+            book,
+            output_dir: PathBuf::from(output_dir),
+        }]
+    }
+
     pub fn perform_logout(&mut self) {
+        let download_dir = self.bookshelf.download_dir.clone();
         self.active_credentials = None;
         self.screen = Screen::Login;
-        self.bookshelf = BookshelfState::default();
+        self.bookshelf = BookshelfState {
+            download_dir_input: TextInputState::from(download_dir.clone()),
+            download_dir,
+            ..BookshelfState::default()
+        };
         self.login.loading = false;
         self.login.error.clear();
         self.login.password = TextInputState::default();
@@ -446,6 +604,10 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn key_with_modifiers(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
     #[test]
     fn bootstrap_autologs_when_complete_saved_credentials_exist() {
         let mut state = AppState::new();
@@ -454,6 +616,7 @@ mod tests {
                 username: "reader".to_owned(),
             }),
             saved_password: Some("secret".to_owned()),
+            download_dir: PathBuf::from(r"C:\Downloads"),
             secure_storage_notice: String::new(),
         }));
 
@@ -465,6 +628,7 @@ mod tests {
             })]
         );
         assert!(state.login.loading);
+        assert_eq!(state.bookshelf.download_dir, r"C:\Downloads");
     }
 
     #[test]
@@ -475,6 +639,7 @@ mod tests {
                 username: "reader".to_owned(),
             }),
             saved_password: None,
+            download_dir: PathBuf::from(r"C:\Downloads"),
             secure_storage_notice: String::new(),
         }));
 
@@ -487,6 +652,7 @@ mod tests {
     fn login_success_moves_to_bookshelf_loading() {
         let mut state = AppState::new();
         state.screen = Screen::Login;
+        state.bookshelf.download_dir = r"C:\Downloads".to_owned();
         state.handle_worker_event(WorkerEvent::LoginFinished(Ok(Credentials {
             username: "reader".to_owned(),
             password: "secret".to_owned(),
@@ -494,6 +660,7 @@ mod tests {
 
         assert_eq!(state.screen, Screen::Bookshelf);
         assert!(state.bookshelf.loading);
+        assert_eq!(state.bookshelf.download_dir, r"C:\Downloads");
         assert_eq!(
             state.saved_account,
             Some(SavedAccount {
@@ -514,13 +681,14 @@ mod tests {
     }
 
     #[test]
-    fn logout_preserves_saved_account() {
+    fn logout_preserves_saved_account_and_download_dir() {
         let mut state = AppState::new();
         state.screen = Screen::Bookshelf;
         state.saved_account = Some(SavedAccount {
             username: "reader".to_owned(),
         });
         state.saved_password = Some("secret".to_owned());
+        state.bookshelf.download_dir = r"C:\Books".to_owned();
         state.bookshelf.items = vec![BookshelfItem {
             code: "1".to_owned(),
             title: "Book".to_owned(),
@@ -531,6 +699,7 @@ mod tests {
 
         assert_eq!(state.screen, Screen::Login);
         assert!(state.login.username.value.is_empty());
+        assert_eq!(state.bookshelf.download_dir, r"C:\Books");
         assert_eq!(state.saved_password.as_deref(), Some("secret"));
     }
 
@@ -739,5 +908,151 @@ mod tests {
 
         assert_eq!(state.login.username.value, "abc");
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn download_folder_editor_opens_with_current_path() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_dir = r"C:\Books".to_owned();
+
+        let commands = state.handle_key(key(KeyCode::Char('o')));
+
+        assert!(commands.is_empty());
+        assert!(state.bookshelf.download_dir_editor_open);
+        assert_eq!(state.bookshelf.download_dir_input.value, r"C:\Books");
+    }
+
+    #[test]
+    fn download_folder_editor_escape_cancels_changes() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir_editor_open = true;
+        state.bookshelf.download_dir_input = TextInputState::from(r"C:\Other".to_owned());
+
+        state.handle_key(key(KeyCode::Esc));
+
+        assert!(!state.bookshelf.download_dir_editor_open);
+        assert_eq!(state.bookshelf.download_dir, r"C:\Books");
+    }
+
+    #[test]
+    fn download_folder_editor_enter_saves_changes() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_dir = std::env::temp_dir()
+            .join("old-download-dir")
+            .display()
+            .to_string();
+        state.bookshelf.download_dir_editor_open = true;
+        state.bookshelf.download_dir_input = TextInputState::from(
+            std::env::temp_dir()
+                .join("new-download-dir")
+                .display()
+                .to_string(),
+        );
+
+        state.handle_key(key(KeyCode::Enter));
+
+        assert!(!state.bookshelf.download_dir_editor_open);
+        assert!(state.bookshelf.download_dir.contains("new-download-dir"));
+        assert!(!state.bookshelf.download_message_is_error);
+    }
+
+    #[test]
+    fn download_command_starts_for_selected_book() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.active_credentials = Some(Credentials {
+            username: "reader".to_owned(),
+            password: "secret".to_owned(),
+        });
+        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.items = vec![BookshelfItem {
+            code: "42".to_owned(),
+            title: "Rust Reader".to_owned(),
+            ebook_url: "https://digi4school.at/ebook/42".to_owned(),
+        }];
+
+        let commands = state.handle_key(key(KeyCode::Char('d')));
+
+        assert_eq!(
+            commands,
+            vec![AppCommand::DownloadSelectedBook {
+                credentials: Credentials {
+                    username: "reader".to_owned(),
+                    password: "secret".to_owned(),
+                },
+                book: BookshelfItem {
+                    code: "42".to_owned(),
+                    title: "Rust Reader".to_owned(),
+                    ebook_url: "https://digi4school.at/ebook/42".to_owned(),
+                },
+                output_dir: PathBuf::from(r"C:\Books"),
+            }]
+        );
+        assert!(state.bookshelf.download_in_progress);
+    }
+
+    #[test]
+    fn download_progress_and_finish_update_state() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_in_progress = true;
+
+        state.handle_worker_event(WorkerEvent::DownloadProgress(DownloadProgressUpdate {
+            downloaded_pages: 7,
+            total_pages: 84,
+        }));
+
+        assert_eq!(
+            state.bookshelf.download_status,
+            Some(DownloadStatusState {
+                downloaded_pages: 7,
+                total_pages: 84,
+            })
+        );
+
+        state.handle_worker_event(WorkerEvent::DownloadFinished(Ok(PathBuf::from(
+            r"C:\Books\Rust Reader.pdf",
+        ))));
+
+        assert!(!state.bookshelf.download_in_progress);
+        assert!(state.bookshelf.download_status.is_none());
+        assert!(state.bookshelf.download_message.contains("Rust Reader.pdf"));
+    }
+
+    #[test]
+    fn repeated_download_key_is_ignored_while_busy() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_in_progress = true;
+        state.active_credentials = Some(Credentials {
+            username: "reader".to_owned(),
+            password: "secret".to_owned(),
+        });
+        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.items = vec![BookshelfItem {
+            code: "42".to_owned(),
+            title: "Rust Reader".to_owned(),
+            ebook_url: "https://digi4school.at/ebook/42".to_owned(),
+        }];
+
+        let commands = state.handle_key(key(KeyCode::Char('d')));
+
+        assert!(commands.is_empty());
+        assert!(state.bookshelf.download_in_progress);
+    }
+
+    #[test]
+    fn download_editor_allows_global_quit() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_dir_editor_open = true;
+
+        let commands = state.handle_key(key_with_modifiers(KeyCode::Char('q'), KeyModifiers::ALT));
+
+        assert_eq!(commands, vec![AppCommand::Quit]);
     }
 }

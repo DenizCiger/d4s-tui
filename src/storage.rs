@@ -1,10 +1,9 @@
 use crate::models::{Credentials, SavedAccount};
 #[cfg(not(test))]
-use directories::BaseDirs;
-use serde_json::json;
+use directories::{BaseDirs, UserDirs};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[cfg(test)]
@@ -37,6 +36,7 @@ pub enum StorageError {
 pub struct BootstrapData {
     pub saved_account: Option<SavedAccount>,
     pub saved_password: Option<String>,
+    pub download_dir: PathBuf,
     pub secure_storage_notice: String,
 }
 
@@ -50,6 +50,14 @@ pub struct SecretStorageDiagnostic {
 struct SecretFileData {
     #[serde(default)]
     entries: HashMap<String, String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
+struct ConfigFileData {
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    download_dir: Option<String>,
 }
 
 pub fn config_dir() -> Result<PathBuf, StorageError> {
@@ -88,19 +96,35 @@ fn account_key(saved: &SavedAccount) -> String {
     saved.username.clone()
 }
 
+fn load_config_data() -> Result<ConfigFileData, StorageError> {
+    let path = config_file()?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfigFileData::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn save_config_data(config: &ConfigFileData) -> Result<(), StorageError> {
+    fs::create_dir_all(config_dir()?)?;
+    fs::write(config_file()?, serde_json::to_vec_pretty(config)?)?;
+    Ok(())
+}
+
 pub fn load_saved_account() -> Option<SavedAccount> {
-    let raw = fs::read_to_string(config_file().ok()?).ok()?;
-    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let config = load_config_data().ok()?;
     Some(SavedAccount {
-        username: parsed.get("username")?.as_str()?.to_owned(),
+        username: config.username?,
     })
 }
 
 pub fn save_saved_account(saved: &SavedAccount) -> Result<(), StorageError> {
-    fs::create_dir_all(config_dir()?)?;
-    let payload = json!({ "username": saved.username });
-    fs::write(config_file()?, serde_json::to_vec_pretty(&payload)?)?;
-    Ok(())
+    let mut config = load_config_data()?;
+    config.username = Some(saved.username.clone());
+    save_config_data(&config)
 }
 
 pub fn save_credentials(credentials: &Credentials) -> Result<(), StorageError> {
@@ -109,10 +133,32 @@ pub fn save_credentials(credentials: &Credentials) -> Result<(), StorageError> {
 }
 
 pub fn clear_saved_account() -> Result<(), StorageError> {
-    if let Ok(path) = config_file() {
-        fs::write(path, b"{}")?;
+    let mut config = load_config_data()?;
+    config.username = None;
+    save_config_data(&config)
+}
+
+pub fn default_download_dir() -> Option<PathBuf> {
+    #[cfg(not(test))]
+    {
+        return UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf));
     }
-    Ok(())
+
+    #[cfg(test)]
+    {
+        return Some(std::env::temp_dir().join("d4s-downloads"));
+    }
+}
+
+pub fn load_download_dir() -> Option<PathBuf> {
+    let config = load_config_data().ok()?;
+    config.download_dir.map(PathBuf::from)
+}
+
+pub fn save_download_dir(path: &Path) -> Result<(), StorageError> {
+    let mut config = load_config_data()?;
+    config.download_dir = Some(path.to_string_lossy().into_owned());
+    save_config_data(&config)
 }
 
 fn command_exists(command: &str) -> bool {
@@ -423,9 +469,13 @@ pub fn build_bootstrap_data() -> BootstrapData {
     let saved_password = saved_account
         .as_ref()
         .and_then(|saved| load_password(saved).ok().flatten());
+    let download_dir = load_download_dir()
+        .or_else(default_download_dir)
+        .unwrap_or_default();
     BootstrapData {
         saved_account,
         saved_password,
+        download_dir,
         secure_storage_notice: if diagnostic.available {
             String::new()
         } else {
@@ -473,6 +523,37 @@ mod tests {
     }
 
     #[test]
+    fn loads_saved_account_from_legacy_config_shape() {
+        with_temp_config_dir(|| {
+            fs::create_dir_all(config_dir().unwrap()).unwrap();
+            fs::write(
+                config_file().unwrap(),
+                serde_json::to_vec_pretty(&serde_json::json!({ "username": "legacy-reader" }))
+                    .unwrap(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                load_saved_account(),
+                Some(SavedAccount {
+                    username: "legacy-reader".to_owned()
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn saves_and_loads_download_dir() {
+        with_temp_config_dir(|| {
+            let download_dir = PathBuf::from(r"C:\Books");
+
+            save_download_dir(&download_dir).unwrap();
+
+            assert_eq!(load_download_dir(), Some(download_dir));
+        });
+    }
+
+    #[test]
     fn saves_and_clears_password() {
         with_temp_config_dir(|| {
             let saved = SavedAccount {
@@ -497,6 +578,10 @@ mod tests {
             let bootstrap = build_bootstrap_data();
             assert_eq!(bootstrap.saved_account, Some(credentials.saved_account()));
             assert_eq!(bootstrap.saved_password.as_deref(), Some("secret"));
+            assert_eq!(
+                bootstrap.download_dir,
+                default_download_dir().unwrap_or_default()
+            );
         });
     }
 
@@ -512,6 +597,26 @@ mod tests {
             assert_eq!(bootstrap.saved_account, Some(saved));
             assert_eq!(bootstrap.saved_password, None);
         });
+    }
+
+    #[test]
+    fn bootstrap_prefers_saved_download_dir() {
+        with_temp_config_dir(|| {
+            let download_dir = std::env::temp_dir().join("saved-download-dir");
+            save_download_dir(&download_dir).unwrap();
+
+            let bootstrap = build_bootstrap_data();
+
+            assert_eq!(bootstrap.download_dir, download_dir);
+        });
+    }
+
+    #[test]
+    fn default_download_dir_matches_helper_expectation() {
+        assert_eq!(
+            default_download_dir(),
+            Some(std::env::temp_dir().join("d4s-downloads"))
+        );
     }
 
     #[test]

@@ -117,6 +117,50 @@ fn execute_command(tx: mpsc::UnboundedSender<RuntimeEvent>, command: AppCommand)
         }
         AppCommand::LoginSaved => {}
         AppCommand::Logout => {}
+        AppCommand::DownloadSelectedBook {
+            credentials,
+            book,
+            output_dir,
+        } => {
+            tokio::spawn(async move {
+                let progress_tx = tx.clone();
+                let result = timeout(
+                    Duration::from_secs(600),
+                    digi::download_selected_book(
+                        &credentials,
+                        &book,
+                        &output_dir,
+                        move |progress| {
+                            let _ = progress_tx.send(RuntimeEvent::Worker(
+                                WorkerEvent::DownloadProgress(d4s::app::DownloadProgressUpdate {
+                                    downloaded_pages: progress.downloaded_pages,
+                                    total_pages: progress.total_pages,
+                                }),
+                            ));
+                        },
+                    ),
+                )
+                .await;
+
+                match result {
+                    Ok(Ok(path)) => {
+                        let _ = tx.send(RuntimeEvent::Worker(WorkerEvent::DownloadFinished(Ok(
+                            path,
+                        ))));
+                    }
+                    Ok(Err(error)) => {
+                        let _ = tx.send(RuntimeEvent::Worker(WorkerEvent::DownloadFinished(Err(
+                            error.to_string(),
+                        ))));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(RuntimeEvent::Worker(WorkerEvent::DownloadFinished(Err(
+                            "Timed out while downloading the selected book.".to_owned(),
+                        ))));
+                    }
+                }
+            });
+        }
         AppCommand::Quit => {}
     }
 }

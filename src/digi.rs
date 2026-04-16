@@ -2,9 +2,12 @@ use crate::models::{BookshelfItem, Credentials};
 use crate::storage::config_dir;
 use async_trait::async_trait;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::page::PrintToPdfParams;
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
+use lopdf::{Document, Object, ObjectId};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +21,7 @@ const BOOKS_URL: &str = "https://digi4school.at/br/xhr/v2/synch";
 const HIDDEN_BOOK_CODE: &str = "25s0e8amk54x";
 const HIDDEN_BOOK_URL: &str = "https://digi4school.at/ebook/25s0e8amk54x";
 static BROWSER_PROFILE_NONCE: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DigiError {
@@ -31,8 +35,16 @@ pub enum DigiError {
     LoginFailed(String),
     #[error("Failed to read bookshelf: {0}")]
     BookshelfFailed(String),
+    #[error("Download failed: {0}")]
+    DownloadFailed(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookDownloadProgress {
+    pub downloaded_pages: usize,
+    pub total_pages: usize,
 }
 
 #[async_trait]
@@ -76,6 +88,28 @@ struct LoginDebugSnapshot {
     hydrated: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct BookPageSnapshot {
+    href: String,
+    has_load_page: bool,
+    has_archive_script: bool,
+    first_page_url: String,
+    page_count: usize,
+    width_hint: String,
+    height_hint: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenderSizeSnapshot {
+    width: f64,
+    height: f64,
+}
+
+struct AuthenticatedBrowser {
+    browser: Browser,
+    handler_task: tokio::task::JoinHandle<()>,
+}
+
 #[async_trait]
 impl DigiClient for BrowserDigiClient {
     async fn login_and_fetch_bookshelf(
@@ -98,6 +132,20 @@ pub async fn fetch_bookshelf_with<T: DigiClient + ?Sized>(
         .login_and_fetch_bookshelf(credentials)
         .await
         .map(normalize_bookshelf_items)
+}
+
+pub async fn download_selected_book<F>(
+    credentials: &Credentials,
+    book: &BookshelfItem,
+    output_dir: &Path,
+    on_progress: F,
+) -> Result<PathBuf, DigiError>
+where
+    F: Fn(BookDownloadProgress) + Send + Sync,
+{
+    BrowserDigiClient
+        .download_book(credentials, book, output_dir, on_progress)
+        .await
 }
 
 fn normalize_bookshelf_items(items: Vec<BookshelfItem>) -> Vec<BookshelfItem> {
@@ -166,21 +214,11 @@ impl BrowserDigiClient {
         &self,
         credentials: &Credentials,
     ) -> Result<Vec<BookshelfItem>, DigiError> {
-        let (mut browser, mut handler) = Self::launch_browser().await?;
-        let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
+        let session = AuthenticatedBrowser::open(credentials).await?;
 
         let result = async {
-            let page = browser
-                .new_page(LOGIN_URL)
-                .await
-                .map_err(Self::automation_error)?;
-
-            Self::fill_login_form(&page, credentials).await?;
-            write_debug_log("Submitted login form, waiting for login result");
-            Self::await_login_result(&page).await?;
-            write_debug_log("Login succeeded, opening bookshelf endpoint");
-
-            let books_page = browser
+            let books_page = session
+                .browser
                 .new_page(BOOKS_URL)
                 .await
                 .map_err(Self::automation_error)?;
@@ -211,14 +249,146 @@ impl BrowserDigiClient {
         }
         .await;
 
-        if timeout(Duration::from_secs(3), browser.close())
-            .await
-            .is_err()
-        {
-            write_debug_log("Timed out while closing browser; continuing shutdown");
-        }
-        handler_task.abort();
+        session.shutdown().await;
         result
+    }
+
+    async fn download_book<F>(
+        &self,
+        credentials: &Credentials,
+        book: &BookshelfItem,
+        output_dir: &Path,
+        on_progress: F,
+    ) -> Result<PathBuf, DigiError>
+    where
+        F: Fn(BookDownloadProgress) + Send + Sync,
+    {
+        let session = AuthenticatedBrowser::open(credentials).await?;
+        let result = self
+            .download_book_with_session(&session.browser, book, output_dir, on_progress)
+            .await;
+        session.shutdown().await;
+        result
+    }
+
+    async fn download_book_with_session<F>(
+        &self,
+        browser: &Browser,
+        book: &BookshelfItem,
+        output_dir: &Path,
+        on_progress: F,
+    ) -> Result<PathBuf, DigiError>
+    where
+        F: Fn(BookDownloadProgress) + Send + Sync,
+    {
+        std::fs::create_dir_all(output_dir).map_err(|error| {
+            DigiError::DownloadFailed(format!(
+                "Could not create download directory {}: {error}",
+                output_dir.display()
+            ))
+        })?;
+
+        let book_page = browser
+            .new_page("about:blank")
+            .await
+            .map_err(Self::automation_error)?;
+        let ebook_url_with_page = format!("{}?page=1", book.ebook_url);
+        book_page
+            .goto(ebook_url_with_page.as_str())
+            .await
+            .map_err(Self::automation_error)?;
+
+        // Wait for page content to render (similar to puppeteer's networkidle2)
+        let started = Instant::now();
+        let landing: BookPageSnapshot = loop {
+            let snapshot: BookPageSnapshot = book_page
+                .evaluate(
+                    r#"() => ({
+                        href: window.location.href,
+                        has_load_page: document.querySelector('#loadPage') !== null,
+                        has_archive_script: Array.from(document.querySelectorAll('script')).some((script) => script.src.includes('/ce.js')),
+                        first_page_url: document.querySelector('#pg1 > object')?.data ?? '',
+                        page_count: document.querySelectorAll('#thumbnailPanel a.thumbnail').length,
+                        width_hint: document.querySelector('#pg1 > object')?.width ?? '',
+                        height_hint: document.querySelector('#pg1 > object')?.height ?? '',
+                    })"#,
+                )
+                .await
+                .map_err(Self::automation_error)?
+                .into_value()
+                .map_err(|error| DigiError::DownloadFailed(error.to_string()))?;
+
+            if !snapshot.first_page_url.trim().is_empty() && snapshot.page_count > 0 {
+                break snapshot;
+            }
+
+            if started.elapsed() > Duration::from_secs(30) {
+                break snapshot;
+            }
+
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let _ = book_page.close().await;
+
+        ensure_supported_book_page(&landing)?;
+        if landing.first_page_url.trim().is_empty() {
+            return Err(DigiError::DownloadFailed(
+                "Could not determine the first rendered page URL.".to_owned(),
+            ));
+        }
+        if landing.page_count == 0 {
+            return Err(DigiError::DownloadFailed(
+                "Could not determine how many pages this book contains.".to_owned(),
+            ));
+        }
+
+        let temp_dir = download_temp_dir(output_dir, &book.title);
+        std::fs::create_dir_all(&temp_dir).map_err(|error| {
+            DigiError::DownloadFailed(format!(
+                "Could not create temporary download directory {}: {error}",
+                temp_dir.display()
+            ))
+        })?;
+
+        let final_path = output_dir.join(sanitized_book_filename(&book.title, &book.code));
+        let base_url = base_url_for_render_page(&landing.href);
+        let width_hint = parse_dimension_hint(&landing.width_hint);
+        let height_hint = parse_dimension_hint(&landing.height_hint);
+
+        let download_result = async {
+            let mut page_paths = Vec::with_capacity(landing.page_count);
+
+            for page_number in 1..=landing.page_count {
+                let page_url = derive_page_url(&base_url, &landing.first_page_url, page_number)?;
+                let page = browser
+                    .new_page("about:blank")
+                    .await
+                    .map_err(Self::automation_error)?;
+                page.goto(page_url.as_str())
+                    .await
+                    .map_err(Self::automation_error)?;
+
+                let render_size = extract_render_size(&page, width_hint, height_hint).await?;
+                let pdf_path = temp_dir.join(format!("{page_number}.pdf"));
+                page.save_pdf(build_pdf_params(render_size), &pdf_path)
+                    .await
+                    .map_err(Self::automation_error)?;
+                let _ = page.close().await;
+                page_paths.push(pdf_path);
+
+                on_progress(BookDownloadProgress {
+                    downloaded_pages: page_number,
+                    total_pages: landing.page_count,
+                });
+            }
+
+            merge_pdf_files(&page_paths, &final_path)?;
+            Ok(final_path)
+        }
+        .await;
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        download_result
     }
 
     async fn fill_login_form(
@@ -417,6 +587,49 @@ impl BrowserDigiClient {
     }
 }
 
+impl AuthenticatedBrowser {
+    async fn open(credentials: &Credentials) -> Result<Self, DigiError> {
+        let (mut browser, mut handler) = BrowserDigiClient::launch_browser().await?;
+        let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
+
+        let login_result = async {
+            let page = browser
+                .new_page(LOGIN_URL)
+                .await
+                .map_err(BrowserDigiClient::automation_error)?;
+
+            BrowserDigiClient::fill_login_form(&page, credentials).await?;
+            write_debug_log("Submitted login form, waiting for login result");
+            BrowserDigiClient::await_login_result(&page).await?;
+            write_debug_log("Login succeeded.");
+
+            Ok::<(), DigiError>(())
+        }
+        .await;
+
+        if let Err(error) = login_result {
+            let _ = timeout(Duration::from_secs(3), browser.close()).await;
+            handler_task.abort();
+            return Err(error);
+        }
+
+        Ok(Self {
+            browser,
+            handler_task,
+        })
+    }
+
+    async fn shutdown(mut self) {
+        if timeout(Duration::from_secs(3), self.browser.close())
+            .await
+            .is_err()
+        {
+            write_debug_log("Timed out while closing browser; continuing shutdown");
+        }
+        self.handler_task.abort();
+    }
+}
+
 fn browser_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
@@ -464,6 +677,299 @@ fn launch_profile_dir(executable: &Path) -> PathBuf {
     ))
 }
 
+fn ensure_supported_book_page(snapshot: &BookPageSnapshot) -> Result<(), DigiError> {
+    if snapshot.href.contains("scook.at") {
+        return Err(DigiError::DownloadFailed(
+            "This book redirects to Scook and is not supported in the TUI downloader yet."
+                .to_owned(),
+        ));
+    }
+    if snapshot.href.contains("bibox2.westermann.de") {
+        return Err(DigiError::DownloadFailed(
+            "This book redirects to BiBox and is not supported in the TUI downloader yet."
+                .to_owned(),
+        ));
+    }
+    if snapshot.href.contains("portal.oebv.at") {
+        return Err(DigiError::DownloadFailed(
+            "This book redirects to OeBV and is not supported in the TUI downloader yet."
+                .to_owned(),
+        ));
+    }
+    if snapshot.has_archive_script {
+        return Err(DigiError::DownloadFailed(
+            "Archive-style books are not supported in the TUI downloader yet.".to_owned(),
+        ));
+    }
+    if !snapshot.has_load_page {
+        return Err(DigiError::DownloadFailed(
+            "This Digi4School book format is not supported in the TUI downloader yet.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn base_url_for_render_page(book_url: &str) -> String {
+    let without_query = book_url.split(['?', '#']).next().unwrap_or(book_url);
+    let end = without_query
+        .rfind('/')
+        .map(|index| index + 1)
+        .unwrap_or(without_query.len());
+    without_query[..end].to_owned()
+}
+
+fn derive_page_url(
+    base_url: &str,
+    first_page_url: &str,
+    page_number: usize,
+) -> Result<String, DigiError> {
+    let relative = first_page_url
+        .strip_prefix(base_url)
+        .unwrap_or(first_page_url);
+    let page_number = page_number.to_string();
+    let replacements = [
+        ("/1/", format!("/{page_number}/")),
+        ("1/", format!("{page_number}/")),
+        ("/1.", format!("/{page_number}.")),
+        ("1.", format!("{page_number}.")),
+    ];
+
+    for (needle, replacement) in replacements {
+        if let Some(stripped) = relative.strip_prefix(needle) {
+            return Ok(format!("{base_url}{replacement}{stripped}"));
+        }
+        if relative.contains(needle) {
+            return Ok(format!(
+                "{base_url}{}",
+                relative.replacen(needle, &replacement, 1)
+            ));
+        }
+    }
+
+    Err(DigiError::DownloadFailed(format!(
+        "Could not derive page {page_number} URL from {first_page_url}."
+    )))
+}
+
+fn parse_dimension_hint(value: &str) -> Option<f64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.ends_with('%') {
+        return None;
+    }
+    let numeric = trimmed.trim_end_matches("px").trim();
+    numeric.parse::<f64>().ok().filter(|value| *value > 0.0)
+}
+
+async fn extract_render_size(
+    page: &chromiumoxide::Page,
+    width_hint: Option<f64>,
+    height_hint: Option<f64>,
+) -> Result<RenderSizeSnapshot, DigiError> {
+    let width_hint = width_hint.unwrap_or(0.0);
+    let height_hint = height_hint.unwrap_or(0.0);
+    let snapshot: RenderSizeSnapshot = page
+        .evaluate_function(format!(
+            r#"() => {{
+                const widthHint = {width_hint};
+                const heightHint = {height_hint};
+                const root = document.documentElement;
+                const svg = root instanceof SVGSVGElement ? root : document.querySelector('svg');
+                const image = document.querySelector('body > img');
+
+                const numeric = (value) => {{
+                    const parsed = Number(value);
+                    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+                }};
+
+                if (svg instanceof SVGSVGElement) {{
+                    const viewBox = svg.viewBox?.baseVal;
+                    const bbox = typeof svg.getBBox === 'function' ? svg.getBBox() : null;
+                    return {{
+                        width: numeric(widthHint) || numeric(svg.getAttribute('width')) || numeric(viewBox?.width) || numeric(bbox?.width) || window.innerWidth,
+                        height: numeric(heightHint) || numeric(svg.getAttribute('height')) || numeric(viewBox?.height) || numeric(bbox?.height) || window.innerHeight,
+                    }};
+                }}
+
+                return {{
+                    width: numeric(widthHint) || numeric(image?.naturalWidth) || numeric(image?.width) || window.innerWidth,
+                    height: numeric(heightHint) || numeric(image?.naturalHeight) || numeric(image?.height) || window.innerHeight,
+                }};
+            }}"#
+        ))
+        .await
+        .map_err(BrowserDigiClient::automation_error)?
+        .into_value()
+        .map_err(|error| DigiError::DownloadFailed(error.to_string()))?;
+
+    if snapshot.width <= 0.0 || snapshot.height <= 0.0 {
+        return Err(DigiError::DownloadFailed(
+            "Could not determine the rendered page size for PDF export.".to_owned(),
+        ));
+    }
+
+    Ok(snapshot)
+}
+
+fn build_pdf_params(render_size: RenderSizeSnapshot) -> PrintToPdfParams {
+    let paper_width = (render_size.width / 96.0).max(0.1);
+    let paper_height = (render_size.height / 96.0).max(0.1);
+
+    PrintToPdfParams::builder()
+        .print_background(true)
+        .paper_width(paper_width)
+        .paper_height(paper_height)
+        .margin_top(0.0)
+        .margin_bottom(0.0)
+        .margin_left(0.0)
+        .margin_right(0.0)
+        .build()
+}
+
+fn download_temp_dir(output_dir: &Path, title: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let nonce = DOWNLOAD_NONCE.fetch_add(1, Ordering::Relaxed);
+    output_dir.join(format!(
+        ".d4s-download-{}-{}-{timestamp}-{nonce}",
+        sanitize_filename::sanitize(title),
+        std::process::id()
+    ))
+}
+
+fn sanitized_book_filename(title: &str, code: &str) -> String {
+    let sanitized = sanitize_filename::sanitize(title);
+    let base = if sanitized.trim().is_empty() {
+        format!("book-{code}")
+    } else {
+        sanitized.into_owned()
+    };
+    format!("{base}.pdf")
+}
+
+fn merge_pdf_files(page_paths: &[PathBuf], output_path: &Path) -> Result<(), DigiError> {
+    if page_paths.is_empty() {
+        return Err(DigiError::DownloadFailed(
+            "No rendered pages were available to merge.".to_owned(),
+        ));
+    }
+
+    let mut documents_pages = BTreeMap::new();
+    let mut documents_objects = BTreeMap::new();
+    let mut document = Document::with_version("1.5");
+    let mut max_id = 1;
+
+    for page_path in page_paths {
+        let mut page_document = Document::load(page_path).map_err(|error| {
+            DigiError::DownloadFailed(format!("Could not load {}: {error}", page_path.display()))
+        })?;
+        page_document.renumber_objects_with(max_id);
+        max_id = page_document.max_id + 1;
+
+        for object_id in page_document.get_pages().into_values() {
+            let object = page_document
+                .get_object(object_id)
+                .map_err(|error| DigiError::DownloadFailed(error.to_string()))?
+                .to_owned();
+            documents_pages.insert(object_id, object);
+        }
+
+        documents_objects.extend(page_document.objects);
+    }
+
+    let mut catalog_object: Option<(ObjectId, Object)> = None;
+    let mut pages_object: Option<(ObjectId, Object)> = None;
+
+    for (object_id, object) in documents_objects {
+        match object.type_name().unwrap_or(b"") {
+            b"Catalog" => {
+                catalog_object = Some((
+                    catalog_object.map(|(id, _)| id).unwrap_or(object_id),
+                    object,
+                ));
+            }
+            b"Pages" => {
+                if let Ok(dictionary) = object.as_dict() {
+                    let mut dictionary = dictionary.clone();
+                    if let Some((_, ref existing_object)) = pages_object {
+                        if let Ok(existing_dictionary) = existing_object.as_dict() {
+                            dictionary.extend(existing_dictionary);
+                        }
+                    }
+                    pages_object = Some((
+                        pages_object.map(|(id, _)| id).unwrap_or(object_id),
+                        Object::Dictionary(dictionary),
+                    ));
+                }
+            }
+            b"Page" | b"Outlines" | b"Outline" => {}
+            _ => {
+                document.objects.insert(object_id, object);
+            }
+        }
+    }
+
+    let Some((page_id, page_object)) = pages_object else {
+        return Err(DigiError::DownloadFailed(
+            "Could not build a merged PDF because no Pages object was found.".to_owned(),
+        ));
+    };
+    let Some((catalog_id, catalog_object)) = catalog_object else {
+        return Err(DigiError::DownloadFailed(
+            "Could not build a merged PDF because no Catalog object was found.".to_owned(),
+        ));
+    };
+
+    for (object_id, object) in &documents_pages {
+        if let Ok(dictionary) = object.as_dict() {
+            let mut dictionary = dictionary.clone();
+            dictionary.set("Parent", page_id);
+            document
+                .objects
+                .insert(*object_id, Object::Dictionary(dictionary));
+        }
+    }
+
+    if let Ok(dictionary) = page_object.as_dict() {
+        let mut dictionary = dictionary.clone();
+        dictionary.set("Count", documents_pages.len() as u32);
+        dictionary.set(
+            "Kids",
+            documents_pages
+                .keys()
+                .copied()
+                .map(Object::Reference)
+                .collect::<Vec<_>>(),
+        );
+        document
+            .objects
+            .insert(page_id, Object::Dictionary(dictionary));
+    }
+
+    if let Ok(dictionary) = catalog_object.as_dict() {
+        let mut dictionary = dictionary.clone();
+        dictionary.set("Pages", page_id);
+        dictionary.remove(b"Outlines");
+        document
+            .objects
+            .insert(catalog_id, Object::Dictionary(dictionary));
+    }
+
+    document.trailer.set("Root", catalog_id);
+    document.max_id = document.objects.len() as u32;
+    document.renumber_objects();
+    document.adjust_zero_pages();
+    document.save(output_path).map_err(|error| {
+        DigiError::DownloadFailed(format!(
+            "Could not save merged PDF {}: {error}",
+            output_path.display()
+        ))
+    })?;
+
+    Ok(())
+}
+
 fn deserialize_book_code<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -496,6 +1002,8 @@ fn write_debug_log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::{Stream, dictionary};
+    use tempfile::tempdir;
 
     struct FakeClient {
         books: Vec<BookshelfItem>,
@@ -583,5 +1091,102 @@ mod tests {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.contains("chrome"))
         );
+    }
+
+    #[test]
+    fn derive_page_url_replaces_first_page_number() {
+        let page_url = derive_page_url(
+            "https://digi4school.at/ebook/42/",
+            "https://digi4school.at/ebook/42/1/1.svg",
+            7,
+        )
+        .unwrap();
+
+        assert_eq!(page_url, "https://digi4school.at/ebook/42/7/1.svg");
+    }
+
+    #[test]
+    fn sanitized_book_filename_falls_back_when_title_is_empty() {
+        assert_eq!(sanitized_book_filename(":::?", "42"), "book-42.pdf");
+    }
+
+    #[test]
+    fn unsupported_redirect_pages_return_clear_errors() {
+        let error = ensure_supported_book_page(&BookPageSnapshot {
+            href: "https://portal.oebv.at/book".to_owned(),
+            has_load_page: false,
+            has_archive_script: false,
+            first_page_url: String::new(),
+            page_count: 0,
+            width_hint: String::new(),
+            height_hint: String::new(),
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("OeBV"));
+    }
+
+    #[test]
+    fn merge_pdf_files_creates_final_pdf_and_cleanup_target() {
+        let temp = tempdir().unwrap();
+        let output_path = temp.path().join("merged.pdf");
+        let first_path = temp.path().join("1.pdf");
+        let second_path = temp.path().join("2.pdf");
+
+        write_fake_pdf(&first_path, "Page 1");
+        write_fake_pdf(&second_path, "Page 2");
+
+        merge_pdf_files(&[first_path.clone(), second_path.clone()], &output_path).unwrap();
+
+        assert!(output_path.exists());
+        assert_eq!(Document::load(&output_path).unwrap().get_pages().len(), 2);
+        assert!(first_path.exists());
+        assert!(second_path.exists());
+    }
+
+    fn write_fake_pdf(path: &Path, text: &str) {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+        let content = lopdf::content::Content {
+            operations: vec![
+                lopdf::content::Operation::new("BT", vec![]),
+                lopdf::content::Operation::new("Tf", vec!["F1".into(), 24.into()]),
+                lopdf::content::Operation::new("Td", vec![72.into(), 720.into()]),
+                lopdf::content::Operation::new("Tj", vec![lopdf::Object::string_literal(text)]),
+                lopdf::content::Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
     }
 }

@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 const BRAND: Color = Color::Cyan;
 const ERROR: Color = Color::Red;
+const SUCCESS: Color = Color::Green;
 const WARNING: Color = Color::Yellow;
 const MUTED: Color = Color::DarkGray;
 const HEADER_BG: Color = Color::Indexed(236);
@@ -122,7 +123,7 @@ fn render_bookshelf(frame: &mut Frame, state: &AppState) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(4),
+            Constraint::Length(6),
         ])
         .split(area);
     let top_chunks = Layout::default()
@@ -168,14 +169,24 @@ fn render_bookshelf(frame: &mut Frame, state: &AppState) {
         top_chunks[0],
     );
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "d4s bookshelf",
-                Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(account_name, Style::default().fg(Color::White)),
-        ]))
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    "d4s bookshelf",
+                    Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(account_name, Style::default().fg(Color::White)),
+            ]),
+            Line::from(vec![
+                Span::styled("Output: ", Style::default().fg(BRAND)),
+                Span::raw(if state.bookshelf.download_dir.trim().is_empty() {
+                    "not set"
+                } else {
+                    state.bookshelf.download_dir.as_str()
+                }),
+            ]),
+        ])
         .block(Block::default().borders(Borders::ALL)),
         top_chunks[1],
     );
@@ -309,14 +320,46 @@ fn render_bookshelf(frame: &mut Frame, state: &AppState) {
         .selected_book()
         .map(|book| format!("Selected: {} [{}]", book.title, book.code))
         .unwrap_or_else(|| "No book selected".to_owned());
-    let controls_line = "Up/Down or j/k move | Home/End jump | / search | l logout | q quit";
-    let footer = vec![Line::from(controls_line), Line::from(selected_line)];
+    let controls_line = "Up/Down or j/k move | Home/End jump | / search | d download | o output folder | l logout | q quit";
+    let output_line = if state.bookshelf.download_dir.trim().is_empty() {
+        "Download folder: not set".to_owned()
+    } else {
+        format!("Download folder: {}", state.bookshelf.download_dir)
+    };
+    let download_line = if state.bookshelf.download_in_progress {
+        let progress = state.bookshelf.download_status.clone().unwrap_or_default();
+        format!(
+            "Downloading {}: {}/{} pages",
+            state.bookshelf.active_download_title, progress.downloaded_pages, progress.total_pages
+        )
+    } else if state.bookshelf.download_message.is_empty() {
+        "Press d to download the selected book.".to_owned()
+    } else {
+        state.bookshelf.download_message.clone()
+    };
+    let download_style = if state.bookshelf.download_in_progress {
+        Style::default().fg(WARNING)
+    } else if state.bookshelf.download_message_is_error {
+        Style::default().fg(ERROR)
+    } else {
+        Style::default().fg(SUCCESS)
+    };
+    let footer = vec![
+        Line::from(controls_line),
+        Line::from(selected_line),
+        Line::from(output_line),
+        Line::from(Span::styled(download_line, download_style)),
+    ];
     frame.render_widget(
         Paragraph::new(footer)
             .block(Block::default().borders(Borders::ALL))
             .wrap(Wrap { trim: false }),
         chunks[2],
     );
+
+    if state.bookshelf.download_dir_editor_open {
+        render_download_dir_editor(frame, state);
+    }
 }
 
 fn login_field_line(label: &str, value: &str, placeholder: &str, focused: bool) -> Line<'static> {
@@ -376,6 +419,37 @@ fn render_input_text(value: &str, cursor: usize) -> String {
         return format!("{value}_");
     }
     value.to_owned()
+}
+
+fn render_download_dir_editor(frame: &mut Frame, state: &AppState) {
+    let area = centered_rect(frame.area(), 75, 25);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from("Set the folder where downloaded PDFs should be saved."),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Path: ", Style::default().fg(BRAND)),
+                Span::raw(render_input_text(
+                    &state.bookshelf.download_dir_input.value,
+                    state.bookshelf.download_dir_input.cursor,
+                )),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Enter save | Esc cancel | Type full path",
+                Style::default().fg(MUTED),
+            )),
+        ])
+        .block(
+            Block::default()
+                .title("Download Folder")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BRAND)),
+        )
+        .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn centered_rect(area: Rect, width_percent: u16, height_percent: u16) -> Rect {
@@ -450,15 +524,41 @@ mod tests {
             search_input: TextInputState::default(),
             loading: false,
             error: String::new(),
+            download_dir: r"C:\Books".to_owned(),
+            download_dir_input: TextInputState::from(r"C:\Books".to_owned()),
+            ..BookshelfState::default()
         };
 
         let text = render_text(&state);
         assert!(text.contains("Rust Reader"));
         assert!(text.contains("Title"));
         assert!(text.contains("/ search"));
+        assert!(text.contains("d download"));
+        assert!(text.contains("Download folder:"));
         assert!(text.contains("d4s bookshelf"));
         assert!(!text.contains("url:"));
         assert!(!text.contains("code: 7"));
+    }
+
+    #[test]
+    fn bookshelf_screen_renders_download_progress_and_folder_editor() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir_editor_open = true;
+        state.bookshelf.download_dir_input = TextInputState::from(r"C:\Books".to_owned());
+        state.bookshelf.download_in_progress = true;
+        state.bookshelf.active_download_title = "Rust Reader".to_owned();
+        state.bookshelf.download_status = Some(crate::app::DownloadStatusState {
+            downloaded_pages: 7,
+            total_pages: 84,
+        });
+
+        let text = render_text(&state);
+
+        assert!(text.contains("Downloading Rust Reader: 7/84 pages"));
+        assert!(text.contains("Download Folder"));
+        assert!(text.contains("Enter save | Esc cancel"));
     }
 
     #[test]
