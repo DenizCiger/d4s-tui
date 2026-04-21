@@ -5,7 +5,7 @@ use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::page::PrintToPdfParams;
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
-use lopdf::{Document, Object, ObjectId};
+use lopdf::{Document, Object, ObjectId, dictionary};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -97,6 +97,7 @@ struct BookPageSnapshot {
     page_count: usize,
     width_hint: String,
     height_hint: String,
+    page_labels: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,6 +312,7 @@ impl BrowserDigiClient {
                         page_count: document.querySelectorAll('#thumbnailPanel a.thumbnail').length,
                         width_hint: document.querySelector('#pg1 > object')?.width ?? '',
                         height_hint: document.querySelector('#pg1 > object')?.height ?? '',
+                        page_labels: Array.from(document.querySelectorAll('#thumbnailPanel a.thumbnail')).map(el => el.querySelector('.thumbnailPage')?.textContent?.trim() ?? ''),
                     })"#,
                 )
                 .await
@@ -318,7 +320,10 @@ impl BrowserDigiClient {
                 .into_value()
                 .map_err(|error| DigiError::DownloadFailed(error.to_string()))?;
 
-            if !snapshot.first_page_url.trim().is_empty() && snapshot.page_count > 0 {
+            if !snapshot.first_page_url.trim().is_empty()
+                && snapshot.page_count > 0
+                && snapshot.page_labels.len() == snapshot.page_count
+            {
                 break snapshot;
             }
 
@@ -382,7 +387,7 @@ impl BrowserDigiClient {
                 });
             }
 
-            merge_pdf_files(&page_paths, &final_path)?;
+            merge_pdf_files(&page_paths, &landing.page_labels, &final_path)?;
             Ok(final_path)
         }
         .await;
@@ -848,7 +853,11 @@ fn sanitized_book_filename(title: &str, code: &str) -> String {
     format!("{base}.pdf")
 }
 
-fn merge_pdf_files(page_paths: &[PathBuf], output_path: &Path) -> Result<(), DigiError> {
+fn merge_pdf_files(
+    page_paths: &[PathBuf],
+    page_labels: &[String],
+    output_path: &Path,
+) -> Result<(), DigiError> {
     if page_paths.is_empty() {
         return Err(DigiError::DownloadFailed(
             "No rendered pages were available to merge.".to_owned(),
@@ -951,6 +960,26 @@ fn merge_pdf_files(page_paths: &[PathBuf], output_path: &Path) -> Result<(), Dig
         let mut dictionary = dictionary.clone();
         dictionary.set("Pages", page_id);
         dictionary.remove(b"Outlines");
+
+        // Build PageLabels number tree so PDF readers show the book's page labels
+        // (e.g. "UI", "UII", "1", "2" instead of physical indices 1, 2, 3, 4)
+        if !page_labels.is_empty() {
+            let nums: Vec<Object> = page_labels
+                .iter()
+                .enumerate()
+                .flat_map(|(i, label)| {
+                    let label_dict = lopdf::dictionary! {
+                        "P" => Object::string_literal(label.as_str()),
+                    };
+                    [Object::Integer(i as i64), Object::Dictionary(label_dict)]
+                })
+                .collect();
+            let page_labels_dict = lopdf::dictionary! {
+                "Nums" => Object::Array(nums),
+            };
+            dictionary.set("PageLabels", Object::Dictionary(page_labels_dict));
+        }
+
         document
             .objects
             .insert(catalog_id, Object::Dictionary(dictionary));
@@ -1120,10 +1149,56 @@ mod tests {
             page_count: 0,
             width_hint: String::new(),
             height_hint: String::new(),
+            page_labels: vec![],
         })
         .unwrap_err();
 
         assert!(error.to_string().contains("OeBV"));
+    }
+
+    #[test]
+    #[test]
+    fn merge_pdf_files_writes_page_labels() {
+        let temp = tempdir().unwrap();
+        let output_path = temp.path().join("labeled.pdf");
+        let p1 = temp.path().join("1.pdf");
+        let p2 = temp.path().join("2.pdf");
+        let p3 = temp.path().join("3.pdf");
+
+        write_fake_pdf(&p1, "UI");
+        write_fake_pdf(&p2, "UII");
+        write_fake_pdf(&p3, "1");
+
+        let labels = vec!["UI".to_owned(), "UII".to_owned(), "1".to_owned()];
+        merge_pdf_files(&[p1, p2, p3], &labels, &output_path).unwrap();
+
+        let doc = Document::load(&output_path).unwrap();
+        let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let catalog = doc.get_object(catalog_id).unwrap().as_dict().unwrap();
+
+        let pl = catalog.get(b"PageLabels").expect("PageLabels missing from catalog");
+        println!("PageLabels object: {:?}", pl);
+
+        // Resolve if it's a reference
+        let pl_dict = match pl {
+            Object::Reference(id) => doc.get_object(*id).unwrap().as_dict().unwrap().clone(),
+            Object::Dictionary(d) => d.clone(),
+            _ => panic!("PageLabels is neither dict nor reference: {:?}", pl),
+        };
+
+        let nums = pl_dict.get(b"Nums").expect("Nums missing").as_array().unwrap();
+        println!("Nums array length: {}", nums.len());
+        assert_eq!(nums.len(), 6, "expected 3 label entries (6 elements)");
+
+        // Check first label is "UI"
+        let first_label_dict = nums[1].as_dict().unwrap();
+        let p_val = first_label_dict.get(b"P").unwrap();
+        println!("First label P value: {:?}", p_val);
+        if let Object::String(bytes, _) = p_val {
+            assert_eq!(std::str::from_utf8(bytes).unwrap(), "UI");
+        } else {
+            panic!("P is not a string: {:?}", p_val);
+        }
     }
 
     #[test]
@@ -1136,7 +1211,7 @@ mod tests {
         write_fake_pdf(&first_path, "Page 1");
         write_fake_pdf(&second_path, "Page 2");
 
-        merge_pdf_files(&[first_path.clone(), second_path.clone()], &output_path).unwrap();
+        merge_pdf_files(&[first_path.clone(), second_path.clone()], &[], &output_path).unwrap();
 
         assert!(output_path.exists());
         assert_eq!(Document::load(&output_path).unwrap().get_pages().len(), 2);
