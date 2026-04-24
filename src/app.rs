@@ -26,8 +26,21 @@ pub enum AppCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgressUpdate {
-    pub downloaded_pages: usize,
-    pub total_pages: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub kind: DownloadProgressKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadProgressKind {
+    Pages,
+    Items,
+}
+
+impl Default for DownloadProgressKind {
+    fn default() -> Self {
+        Self::Pages
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,8 +115,9 @@ pub struct LoginState {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadStatusState {
-    pub downloaded_pages: usize,
-    pub total_pages: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub kind: DownloadProgressKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -301,8 +315,9 @@ impl AppState {
     fn handle_download_progress(&mut self, progress: DownloadProgressUpdate) -> Vec<AppCommand> {
         self.bookshelf.download_in_progress = true;
         self.bookshelf.download_status = Some(DownloadStatusState {
-            downloaded_pages: progress.downloaded_pages,
-            total_pages: progress.total_pages,
+            completed: progress.completed,
+            total: progress.total,
+            kind: progress.kind,
         });
         Vec::new()
     }
@@ -1002,15 +1017,17 @@ mod tests {
         state.bookshelf.download_in_progress = true;
 
         state.handle_worker_event(WorkerEvent::DownloadProgress(DownloadProgressUpdate {
-            downloaded_pages: 7,
-            total_pages: 84,
+            completed: 7,
+            total: 84,
+            kind: DownloadProgressKind::Pages,
         }));
 
         assert_eq!(
             state.bookshelf.download_status,
             Some(DownloadStatusState {
-                downloaded_pages: 7,
-                total_pages: 84,
+                completed: 7,
+                total: 84,
+                kind: DownloadProgressKind::Pages,
             })
         );
 
@@ -1021,6 +1038,36 @@ mod tests {
         assert!(!state.bookshelf.download_in_progress);
         assert!(state.bookshelf.download_status.is_none());
         assert!(state.bookshelf.download_message.contains("Rust Reader.pdf"));
+    }
+
+    #[test]
+    fn item_download_progress_and_folder_finish_update_state() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_in_progress = true;
+
+        state.handle_worker_event(WorkerEvent::DownloadProgress(DownloadProgressUpdate {
+            completed: 2,
+            total: 5,
+            kind: DownloadProgressKind::Items,
+        }));
+
+        assert_eq!(
+            state.bookshelf.download_status,
+            Some(DownloadStatusState {
+                completed: 2,
+                total: 5,
+                kind: DownloadProgressKind::Items,
+            })
+        );
+
+        state.handle_worker_event(WorkerEvent::DownloadFinished(Ok(PathBuf::from(
+            r"C:\Books\Best Shots",
+        ))));
+
+        assert!(!state.bookshelf.download_in_progress);
+        assert!(state.bookshelf.download_status.is_none());
+        assert!(state.bookshelf.download_message.contains("Best Shots"));
     }
 
     #[test]

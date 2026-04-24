@@ -133,8 +133,16 @@ fn execute_command(tx: mpsc::UnboundedSender<RuntimeEvent>, command: AppCommand)
                         move |progress| {
                             let _ = progress_tx.send(RuntimeEvent::Worker(
                                 WorkerEvent::DownloadProgress(d4s::app::DownloadProgressUpdate {
-                                    downloaded_pages: progress.downloaded_pages,
-                                    total_pages: progress.total_pages,
+                                    completed: progress.completed,
+                                    total: progress.total,
+                                    kind: match progress.kind {
+                                        digi::DownloadProgressKind::Pages => {
+                                            d4s::app::DownloadProgressKind::Pages
+                                        }
+                                        digi::DownloadProgressKind::Items => {
+                                            d4s::app::DownloadProgressKind::Items
+                                        }
+                                    },
                                 }),
                             ));
                         },

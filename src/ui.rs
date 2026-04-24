@@ -328,9 +328,13 @@ fn render_bookshelf(frame: &mut Frame, state: &AppState) {
     };
     let download_line = if state.bookshelf.download_in_progress {
         let progress = state.bookshelf.download_status.clone().unwrap_or_default();
+        let unit = match progress.kind {
+            crate::app::DownloadProgressKind::Pages => "pages",
+            crate::app::DownloadProgressKind::Items => "items",
+        };
         format!(
-            "Downloading {}: {}/{} pages",
-            state.bookshelf.active_download_title, progress.downloaded_pages, progress.total_pages
+            "Downloading {}: {}/{} {}",
+            state.bookshelf.active_download_title, progress.completed, progress.total, unit
         )
     } else if state.bookshelf.download_message.is_empty() {
         "Press d to download the selected book.".to_owned()
@@ -550,8 +554,9 @@ mod tests {
         state.bookshelf.download_in_progress = true;
         state.bookshelf.active_download_title = "Rust Reader".to_owned();
         state.bookshelf.download_status = Some(crate::app::DownloadStatusState {
-            downloaded_pages: 7,
-            total_pages: 84,
+            completed: 7,
+            total: 84,
+            kind: crate::app::DownloadProgressKind::Pages,
         });
 
         let text = render_text(&state);
@@ -559,6 +564,23 @@ mod tests {
         assert!(text.contains("Downloading Rust Reader: 7/84 pages"));
         assert!(text.contains("Download Folder"));
         assert!(text.contains("Enter save | Esc cancel"));
+    }
+
+    #[test]
+    fn bookshelf_screen_renders_item_download_progress() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_in_progress = true;
+        state.bookshelf.active_download_title = "Best Shots".to_owned();
+        state.bookshelf.download_status = Some(crate::app::DownloadStatusState {
+            completed: 2,
+            total: 9,
+            kind: crate::app::DownloadProgressKind::Items,
+        });
+
+        let text = render_text(&state);
+
+        assert!(text.contains("Downloading Best Shots: 2/9 items"));
     }
 
     #[test]

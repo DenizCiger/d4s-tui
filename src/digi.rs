@@ -8,7 +8,7 @@ use futures::StreamExt;
 use lopdf::{Document, Object, ObjectId, dictionary};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,8 +43,15 @@ pub enum DigiError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookDownloadProgress {
-    pub downloaded_pages: usize,
-    pub total_pages: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub kind: DownloadProgressKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadProgressKind {
+    Pages,
+    Items,
 }
 
 #[async_trait]
@@ -98,6 +105,47 @@ struct BookPageSnapshot {
     width_hint: String,
     height_hint: String,
     page_labels: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveSnapshot {
+    folders: Vec<ArchiveFolderSnapshot>,
+    entries: Vec<ArchiveEntrySnapshot>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveFolderSnapshot {
+    id: Option<i64>,
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveEntrySnapshot {
+    url: String,
+    title: String,
+    folder_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArchiveItem {
+    Document {
+        title: String,
+        url: String,
+    },
+    BookRef {
+        title: String,
+        url: String,
+    },
+    Folder {
+        title: String,
+        items: Vec<ArchiveItem>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveProgress {
+    completed: usize,
+    total: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,10 +368,10 @@ impl BrowserDigiClient {
                 .into_value()
                 .map_err(|error| DigiError::DownloadFailed(error.to_string()))?;
 
-            if !snapshot.first_page_url.trim().is_empty()
+            let ebook_ready = !snapshot.first_page_url.trim().is_empty()
                 && snapshot.page_count > 0
-                && snapshot.page_labels.len() == snapshot.page_count
-            {
+                && snapshot.page_labels.len() == snapshot.page_count;
+            if ebook_ready || snapshot.has_archive_script {
                 break snapshot;
             }
 
@@ -336,6 +384,47 @@ impl BrowserDigiClient {
         let _ = book_page.close().await;
 
         ensure_supported_book_page(&landing)?;
+        if landing.has_archive_script && !landing.has_load_page {
+            return self
+                .download_archive_with_session(
+                    browser,
+                    book,
+                    &landing.href,
+                    output_dir,
+                    on_progress,
+                )
+                .await;
+        }
+
+        self.download_digi_book_pdf(
+            browser,
+            &book.title,
+            &book.code,
+            &landing,
+            output_dir,
+            |completed, total| {
+                on_progress(BookDownloadProgress {
+                    completed,
+                    total,
+                    kind: DownloadProgressKind::Pages,
+                });
+            },
+        )
+        .await
+    }
+
+    async fn download_digi_book_pdf<F>(
+        &self,
+        browser: &Browser,
+        title: &str,
+        code: &str,
+        landing: &BookPageSnapshot,
+        output_dir: &Path,
+        on_page_progress: F,
+    ) -> Result<PathBuf, DigiError>
+    where
+        F: Fn(usize, usize) + Send + Sync,
+    {
         if landing.first_page_url.trim().is_empty() {
             return Err(DigiError::DownloadFailed(
                 "Could not determine the first rendered page URL.".to_owned(),
@@ -347,7 +436,7 @@ impl BrowserDigiClient {
             ));
         }
 
-        let temp_dir = download_temp_dir(output_dir, &book.title);
+        let temp_dir = download_temp_dir(output_dir, title);
         std::fs::create_dir_all(&temp_dir).map_err(|error| {
             DigiError::DownloadFailed(format!(
                 "Could not create temporary download directory {}: {error}",
@@ -355,7 +444,7 @@ impl BrowserDigiClient {
             ))
         })?;
 
-        let final_path = output_dir.join(sanitized_book_filename(&book.title, &book.code));
+        let final_path = output_dir.join(sanitized_book_filename(title, code));
         let base_url = base_url_for_render_page(&landing.href);
         let width_hint = parse_dimension_hint(&landing.width_hint);
         let height_hint = parse_dimension_hint(&landing.height_hint);
@@ -381,10 +470,7 @@ impl BrowserDigiClient {
                 let _ = page.close().await;
                 page_paths.push(pdf_path);
 
-                on_progress(BookDownloadProgress {
-                    downloaded_pages: page_number,
-                    total_pages: landing.page_count,
-                });
+                on_page_progress(page_number, landing.page_count);
             }
 
             merge_pdf_files(&page_paths, &landing.page_labels, &final_path)?;
@@ -394,6 +480,163 @@ impl BrowserDigiClient {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         download_result
+    }
+
+    async fn download_archive_with_session<F>(
+        &self,
+        browser: &Browser,
+        book: &BookshelfItem,
+        archive_url: &str,
+        output_dir: &Path,
+        on_progress: F,
+    ) -> Result<PathBuf, DigiError>
+    where
+        F: Fn(BookDownloadProgress) + Send + Sync,
+    {
+        let archive_dir = output_dir.join(sanitized_path_segment(&book.title, &book.code));
+        std::fs::create_dir_all(&archive_dir).map_err(|error| {
+            DigiError::DownloadFailed(format!(
+                "Could not create archive download directory {}: {error}",
+                archive_dir.display()
+            ))
+        })?;
+
+        let items = scrape_archive_items(browser, archive_url).await?;
+        let mut progress = ArchiveProgress {
+            completed: 0,
+            total: count_archive_download_items(&items),
+        };
+        on_progress(BookDownloadProgress {
+            completed: 0,
+            total: progress.total,
+            kind: DownloadProgressKind::Items,
+        });
+
+        for item in &items {
+            self.download_archive_item(
+                browser,
+                item,
+                &archive_dir,
+                archive_url,
+                &mut progress,
+                &on_progress,
+            )
+            .await?;
+        }
+
+        Ok(archive_dir)
+    }
+
+    async fn download_archive_item<F>(
+        &self,
+        browser: &Browser,
+        item: &ArchiveItem,
+        output_dir: &Path,
+        archive_url: &str,
+        progress: &mut ArchiveProgress,
+        on_progress: &F,
+    ) -> Result<(), DigiError>
+    where
+        F: Fn(BookDownloadProgress) + Send + Sync,
+    {
+        match item {
+            ArchiveItem::Document { title, url } => {
+                download_document_with_cookies(browser, archive_url, url, &output_dir.join(title))
+                    .await?;
+                progress.completed += 1;
+                on_progress(BookDownloadProgress {
+                    completed: progress.completed,
+                    total: progress.total,
+                    kind: DownloadProgressKind::Items,
+                });
+            }
+            ArchiveItem::BookRef { title, url } => {
+                self.download_nested_book_ref(
+                    browser,
+                    title,
+                    url,
+                    output_dir,
+                    progress,
+                    on_progress,
+                )
+                .await?;
+            }
+            ArchiveItem::Folder { title, items } => {
+                let folder_dir = output_dir.join(title);
+                std::fs::create_dir_all(&folder_dir).map_err(|error| {
+                    DigiError::DownloadFailed(format!(
+                        "Could not create archive folder {}: {error}",
+                        folder_dir.display()
+                    ))
+                })?;
+                for child in items {
+                    Box::pin(self.download_archive_item(
+                        browser,
+                        child,
+                        &folder_dir,
+                        archive_url,
+                        progress,
+                        on_progress,
+                    ))
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn download_nested_book_ref<F>(
+        &self,
+        browser: &Browser,
+        title: &str,
+        url: &str,
+        output_dir: &Path,
+        progress: &mut ArchiveProgress,
+        on_progress: &F,
+    ) -> Result<(), DigiError>
+    where
+        F: Fn(BookDownloadProgress) + Send + Sync,
+    {
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .map_err(Self::automation_error)?;
+        page.goto(url).await.map_err(Self::automation_error)?;
+        let landing = wait_for_book_page_snapshot(&page).await?;
+        let _ = page.close().await;
+
+        ensure_supported_book_page(&landing)?;
+        if landing.has_archive_script && !landing.has_load_page {
+            let items = scrape_archive_items(browser, &landing.href).await?;
+            for item in &items {
+                Box::pin(self.download_archive_item(
+                    browser,
+                    item,
+                    output_dir,
+                    &landing.href,
+                    progress,
+                    on_progress,
+                ))
+                .await?;
+            }
+        } else {
+            self.download_digi_book_pdf(
+                browser,
+                title,
+                title,
+                &landing,
+                output_dir,
+                |_page, _total| {},
+            )
+            .await?;
+            progress.completed += 1;
+            on_progress(BookDownloadProgress {
+                completed: progress.completed,
+                total: progress.total,
+                kind: DownloadProgressKind::Items,
+            });
+        }
+        Ok(())
     }
 
     async fn fill_login_form(
@@ -701,16 +944,254 @@ fn ensure_supported_book_page(snapshot: &BookPageSnapshot) -> Result<(), DigiErr
                 .to_owned(),
         ));
     }
-    if snapshot.has_archive_script {
-        return Err(DigiError::DownloadFailed(
-            "Archive-style books are not supported in the TUI downloader yet.".to_owned(),
-        ));
-    }
-    if !snapshot.has_load_page {
+    if !snapshot.has_load_page && !snapshot.has_archive_script {
         return Err(DigiError::DownloadFailed(
             "This Digi4School book format is not supported in the TUI downloader yet.".to_owned(),
         ));
     }
+    Ok(())
+}
+
+async fn wait_for_book_page_snapshot(
+    page: &chromiumoxide::Page,
+) -> Result<BookPageSnapshot, DigiError> {
+    let started = Instant::now();
+    loop {
+        let snapshot: BookPageSnapshot = page
+            .evaluate(
+                r#"() => ({
+                    href: window.location.href,
+                    has_load_page: document.querySelector('#loadPage') !== null,
+                    has_archive_script: Array.from(document.querySelectorAll('script')).some((script) => script.src.includes('/ce.js')),
+                    first_page_url: document.querySelector('#pg1 > object')?.data ?? '',
+                    page_count: document.querySelectorAll('#thumbnailPanel a.thumbnail').length,
+                    width_hint: document.querySelector('#pg1 > object')?.width ?? '',
+                    height_hint: document.querySelector('#pg1 > object')?.height ?? '',
+                    page_labels: Array.from(document.querySelectorAll('#thumbnailPanel a.thumbnail')).map(el => el.querySelector('.thumbnailPage')?.textContent?.trim() ?? ''),
+                })"#,
+            )
+            .await
+            .map_err(BrowserDigiClient::automation_error)?
+            .into_value()
+            .map_err(|error| DigiError::DownloadFailed(error.to_string()))?;
+
+        let ebook_ready = !snapshot.first_page_url.trim().is_empty()
+            && snapshot.page_count > 0
+            && snapshot.page_labels.len() == snapshot.page_count;
+        if ebook_ready || snapshot.has_archive_script {
+            return Ok(snapshot);
+        }
+
+        if started.elapsed() > Duration::from_secs(30) {
+            return Ok(snapshot);
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn scrape_archive_items(
+    browser: &Browser,
+    archive_url: &str,
+) -> Result<Vec<ArchiveItem>, DigiError> {
+    let page = browser
+        .new_page("about:blank")
+        .await
+        .map_err(BrowserDigiClient::automation_error)?;
+    page.goto(archive_url)
+        .await
+        .map_err(BrowserDigiClient::automation_error)?;
+
+    let started = Instant::now();
+    let snapshot: ArchiveSnapshot = loop {
+        let snapshot: ArchiveSnapshot = page
+            .evaluate(
+                r#"() => {
+                    const parseId = (value) => {
+                        const parsed = Number.parseInt(value ?? '', 10);
+                        return Number.isFinite(parsed) ? parsed : null;
+                    };
+                    const clean = (value) => (value ?? '').replace(/\s+/g, ' ').trim();
+                    const titleFor = (a) => clean(
+                        a.querySelector('h1')?.innerText ||
+                        a.querySelector('h2')?.innerText ||
+                        a.querySelector('.title')?.innerText ||
+                        a.querySelector('.name')?.innerText ||
+                        a.getAttribute('title') ||
+                        a.getAttribute('aria-label') ||
+                        a.innerText ||
+                        a.textContent
+                    );
+                    return {
+                        folders: Array.from(document.querySelectorAll('#content > a.directory')).map((a) => ({
+                            id: parseId(a.id),
+                            title: titleFor(a),
+                        })),
+                        entries: Array.from(document.querySelectorAll('#content > a:not(.directory)')).map((a) => {
+                            const folderClass = Array.from(a.classList).find((name) => name !== 'sub' && Number.isFinite(Number.parseInt(name, 10)));
+                            return {
+                                url: a.href,
+                                title: titleFor(a),
+                                folder_id: a.classList.contains('sub') ? parseId(folderClass) : null,
+                            };
+                        }),
+                    };
+                }"#,
+            )
+            .await
+            .map_err(BrowserDigiClient::automation_error)?
+            .into_value()
+            .map_err(|error| DigiError::DownloadFailed(error.to_string()))?;
+        if !snapshot.folders.is_empty()
+            || !snapshot.entries.is_empty()
+            || started.elapsed() > Duration::from_secs(30)
+        {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let _ = page.close().await;
+
+    build_archive_items(snapshot)
+}
+
+fn build_archive_items(snapshot: ArchiveSnapshot) -> Result<Vec<ArchiveItem>, DigiError> {
+    let mut folders = BTreeMap::<i64, (String, Vec<ArchiveItem>)>::new();
+    for folder in snapshot.folders {
+        let Some(folder_id) = folder.id else {
+            return Err(DigiError::DownloadFailed(
+                "Could not determine the id of a folder in this archive.".to_owned(),
+            ));
+        };
+        let title = sanitized_path_segment(&folder.title, &format!("folder-{folder_id}"));
+        folders.insert(folder_id, (title, Vec::new()));
+    }
+
+    let mut root_items = Vec::new();
+    for entry in snapshot.entries {
+        if entry.title.trim().is_empty() {
+            return Err(DigiError::DownloadFailed(format!(
+                "Could not find the title of an archive item with URL {}.",
+                entry.url
+            )));
+        }
+        let item = if is_archive_book_ref_url(&entry.url) {
+            ArchiveItem::BookRef {
+                title: sanitized_path_segment(&entry.title, "book"),
+                url: entry.url,
+            }
+        } else {
+            ArchiveItem::Document {
+                title: sanitized_path_segment(&entry.title, "document"),
+                url: entry.url,
+            }
+        };
+
+        if let Some(folder_id) = entry.folder_id {
+            let Some((_, items)) = folders.get_mut(&folder_id) else {
+                return Err(DigiError::DownloadFailed(format!(
+                    "Could not match folder id {folder_id} in this archive."
+                )));
+            };
+            items.push(item);
+        } else {
+            root_items.push(item);
+        }
+    }
+
+    root_items.extend(
+        folders
+            .into_values()
+            .map(|(title, items)| ArchiveItem::Folder { title, items }),
+    );
+    Ok(root_items)
+}
+
+fn is_archive_book_ref_url(url: &str) -> bool {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query.ends_with(".html")
+        || without_query
+            .rsplit_once("/ebook/")
+            .is_some_and(|(_, code)| {
+                !code.is_empty()
+                    && code
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            })
+}
+
+fn count_archive_download_items(items: &[ArchiveItem]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            ArchiveItem::Document { .. } | ArchiveItem::BookRef { .. } => 1,
+            ArchiveItem::Folder { items, .. } => count_archive_download_items(items),
+        })
+        .sum()
+}
+
+async fn download_document_with_cookies(
+    browser: &Browser,
+    archive_url: &str,
+    document_url: &str,
+    destination: &Path,
+) -> Result<(), DigiError> {
+    let page = browser
+        .new_page("about:blank")
+        .await
+        .map_err(BrowserDigiClient::automation_error)?;
+    page.goto(archive_url)
+        .await
+        .map_err(BrowserDigiClient::automation_error)?;
+    let cookies = page
+        .get_cookies()
+        .await
+        .map_err(BrowserDigiClient::automation_error)?;
+    let _ = page.close().await;
+
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            DigiError::DownloadFailed(format!(
+                "Could not create download directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let cookie_header = cookies
+        .iter()
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let response = reqwest::Client::new()
+        .get(document_url)
+        .header(reqwest::header::COOKIE, cookie_header)
+        .send()
+        .await
+        .map_err(|error| {
+            DigiError::DownloadFailed(format!("Could not download {document_url}: {error}"))
+        })?;
+    if !response.status().is_success() {
+        return Err(DigiError::DownloadFailed(format!(
+            "Could not download {document_url}: HTTP {}",
+            response.status()
+        )));
+    }
+    let bytes = response.bytes().await.map_err(|error| {
+        DigiError::DownloadFailed(format!("Could not read {document_url}: {error}"))
+    })?;
+    let mut file = File::create(destination).map_err(|error| {
+        DigiError::DownloadFailed(format!(
+            "Could not create {}: {error}",
+            destination.display()
+        ))
+    })?;
+    file.write_all(&bytes).map_err(|error| {
+        DigiError::DownloadFailed(format!(
+            "Could not write {}: {error}",
+            destination.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -844,13 +1325,17 @@ fn download_temp_dir(output_dir: &Path, title: &str) -> PathBuf {
 }
 
 fn sanitized_book_filename(title: &str, code: &str) -> String {
-    let sanitized = sanitize_filename::sanitize(title);
-    let base = if sanitized.trim().is_empty() {
-        format!("book-{code}")
+    let base = sanitized_path_segment(title, &format!("book-{code}"));
+    format!("{base}.pdf")
+}
+
+fn sanitized_path_segment(value: &str, fallback: &str) -> String {
+    let sanitized = sanitize_filename::sanitize(value);
+    if sanitized.trim().is_empty() {
+        fallback.to_owned()
     } else {
         sanitized.into_owned()
-    };
-    format!("{base}.pdf")
+    }
 }
 
 fn merge_pdf_files(
@@ -1140,6 +1625,132 @@ mod tests {
     }
 
     #[test]
+    fn archive_path_helpers_keep_plain_ebook_and_archive_layouts() {
+        let output = Path::new(r"C:\Books");
+
+        assert_eq!(
+            output.join(sanitized_book_filename("Rust Reader", "42")),
+            PathBuf::from(r"C:\Books\Rust Reader.pdf")
+        );
+        assert_eq!(
+            output.join(sanitized_path_segment("Best Shots: Audio?", "42")),
+            PathBuf::from(r"C:\Books\Best Shots Audio")
+        );
+    }
+
+    #[test]
+    fn archive_snapshot_builds_root_documents_folders_and_book_refs() {
+        let items = build_archive_items(ArchiveSnapshot {
+            folders: vec![ArchiveFolderSnapshot {
+                id: Some(7),
+                title: "Audiofiles".to_owned(),
+            }],
+            entries: vec![
+                ArchiveEntrySnapshot {
+                    url: "https://digi4school.at/files/intro.mp3".to_owned(),
+                    title: "Intro.mp3".to_owned(),
+                    folder_id: None,
+                },
+                ArchiveEntrySnapshot {
+                    url: "https://digi4school.at/ebook/abc123".to_owned(),
+                    title: "E-Book".to_owned(),
+                    folder_id: None,
+                },
+                ArchiveEntrySnapshot {
+                    url: "https://digi4school.at/files/unit1.mp3".to_owned(),
+                    title: "Unit 1.mp3".to_owned(),
+                    folder_id: Some(7),
+                },
+            ],
+        })
+        .unwrap();
+
+        assert_eq!(
+            items,
+            vec![
+                ArchiveItem::Document {
+                    title: "Intro.mp3".to_owned(),
+                    url: "https://digi4school.at/files/intro.mp3".to_owned(),
+                },
+                ArchiveItem::BookRef {
+                    title: "E-Book".to_owned(),
+                    url: "https://digi4school.at/ebook/abc123".to_owned(),
+                },
+                ArchiveItem::Folder {
+                    title: "Audiofiles".to_owned(),
+                    items: vec![ArchiveItem::Document {
+                        title: "Unit 1.mp3".to_owned(),
+                        url: "https://digi4school.at/files/unit1.mp3".to_owned(),
+                    }],
+                },
+            ]
+        );
+        assert_eq!(count_archive_download_items(&items), 3);
+    }
+
+    #[test]
+    fn archive_snapshot_falls_back_for_blank_folder_titles() {
+        let items = build_archive_items(ArchiveSnapshot {
+            folders: vec![ArchiveFolderSnapshot {
+                id: Some(7),
+                title: String::new(),
+            }],
+            entries: vec![ArchiveEntrySnapshot {
+                url: "https://digi4school.at/files/unit1.mp3".to_owned(),
+                title: "Unit 1.mp3".to_owned(),
+                folder_id: Some(7),
+            }],
+        })
+        .unwrap();
+
+        assert_eq!(
+            items,
+            vec![ArchiveItem::Folder {
+                title: "folder-7".to_owned(),
+                items: vec![ArchiveItem::Document {
+                    title: "Unit 1.mp3".to_owned(),
+                    url: "https://digi4school.at/files/unit1.mp3".to_owned(),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn archive_snapshot_reports_missing_item_titles_and_bad_folder_ids() {
+        let missing_title = build_archive_items(ArchiveSnapshot {
+            folders: vec![],
+            entries: vec![ArchiveEntrySnapshot {
+                url: "https://digi4school.at/files/no-title.mp3".to_owned(),
+                title: String::new(),
+                folder_id: None,
+            }],
+        })
+        .unwrap_err();
+        assert!(missing_title.to_string().contains("title"));
+
+        let missing_folder_id = build_archive_items(ArchiveSnapshot {
+            folders: vec![ArchiveFolderSnapshot {
+                id: None,
+                title: "Audiofiles".to_owned(),
+            }],
+            entries: vec![],
+        })
+        .unwrap_err();
+        assert!(missing_folder_id.to_string().contains("id of a folder"));
+
+        let bad_folder = build_archive_items(ArchiveSnapshot {
+            folders: vec![],
+            entries: vec![ArchiveEntrySnapshot {
+                url: "https://digi4school.at/files/unit1.mp3".to_owned(),
+                title: "Unit 1.mp3".to_owned(),
+                folder_id: Some(12),
+            }],
+        })
+        .unwrap_err();
+        assert!(bad_folder.to_string().contains("folder id 12"));
+    }
+
+    #[test]
     fn unsupported_redirect_pages_return_clear_errors() {
         let error = ensure_supported_book_page(&BookPageSnapshot {
             href: "https://portal.oebv.at/book".to_owned(),
@@ -1156,7 +1767,6 @@ mod tests {
         assert!(error.to_string().contains("OeBV"));
     }
 
-    #[test]
     #[test]
     fn merge_pdf_files_writes_page_labels() {
         let temp = tempdir().unwrap();
@@ -1176,7 +1786,9 @@ mod tests {
         let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
         let catalog = doc.get_object(catalog_id).unwrap().as_dict().unwrap();
 
-        let pl = catalog.get(b"PageLabels").expect("PageLabels missing from catalog");
+        let pl = catalog
+            .get(b"PageLabels")
+            .expect("PageLabels missing from catalog");
         println!("PageLabels object: {:?}", pl);
 
         // Resolve if it's a reference
@@ -1186,7 +1798,11 @@ mod tests {
             _ => panic!("PageLabels is neither dict nor reference: {:?}", pl),
         };
 
-        let nums = pl_dict.get(b"Nums").expect("Nums missing").as_array().unwrap();
+        let nums = pl_dict
+            .get(b"Nums")
+            .expect("Nums missing")
+            .as_array()
+            .unwrap();
         println!("Nums array length: {}", nums.len());
         assert_eq!(nums.len(), 6, "expected 3 label entries (6 elements)");
 
@@ -1211,7 +1827,12 @@ mod tests {
         write_fake_pdf(&first_path, "Page 1");
         write_fake_pdf(&second_path, "Page 2");
 
-        merge_pdf_files(&[first_path.clone(), second_path.clone()], &[], &output_path).unwrap();
+        merge_pdf_files(
+            &[first_path.clone(), second_path.clone()],
+            &[],
+            &output_path,
+        )
+        .unwrap();
 
         assert!(output_path.exists());
         assert_eq!(Document::load(&output_path).unwrap().get_pages().len(), 2);
