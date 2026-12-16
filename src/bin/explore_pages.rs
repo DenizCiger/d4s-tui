@@ -10,19 +10,10 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 fn find_chrome() -> PathBuf {
-    let candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.exists() {
-            return p;
-        }
-    }
-    panic!("No Chrome/Edge found");
+    d4s::digi::browser_candidates()
+        .into_iter()
+        .next()
+        .expect("No Chrome/Chromium-based browser found")
 }
 
 #[tokio::main]
@@ -55,9 +46,7 @@ async fn main() {
     .await
     .expect("browser launch failed");
 
-    let _handler_task = tokio::spawn(async move {
-        while let Some(_) = handler.next().await {}
-    });
+    let _handler_task = tokio::spawn(async move { while let Some(_) = handler.next().await {} });
 
     // Login
     println!("Logging in as {}...", username);
@@ -140,7 +129,10 @@ async fn main() {
                 .unwrap()
                 .into_value()
                 .unwrap();
-            println!("  [{}s] thumbnails={} pg1={}", i, ready["thumbnail_count"], ready["pg1_data"]);
+            println!(
+                "  [{}s] thumbnails={} pg1={}",
+                i, ready["thumbnail_count"], ready["pg1_data"]
+            );
             if ready["thumbnail_count"].as_u64().unwrap_or(0) > 0 {
                 break;
             }

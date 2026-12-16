@@ -3,8 +3,11 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use d4s::app::{AppCommand, AppState, WorkerEvent};
-use d4s::digi;
+use d4s::app::{
+    AppCommand, AppState, BatchDownloadSummary, DownloadProgressKind, DownloadProgressUpdate,
+    WorkerEvent,
+};
+use d4s::digi::{self, BatchBookOutcome};
 use d4s::ui;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -45,7 +48,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         execute_command(tx.clone(), command);
     }
 
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         terminal.draw(|frame| ui::render(frame, &state))?;
         tokio::select! {
@@ -65,7 +68,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     }
                 }
             }
-            _ = tick.tick() => {}
+            _ = tick.tick() => state.on_tick(),
         }
     }
 
@@ -130,22 +133,7 @@ fn execute_command(tx: mpsc::UnboundedSender<RuntimeEvent>, command: AppCommand)
                         &credentials,
                         &book,
                         &output_dir,
-                        move |progress| {
-                            let _ = progress_tx.send(RuntimeEvent::Worker(
-                                WorkerEvent::DownloadProgress(d4s::app::DownloadProgressUpdate {
-                                    completed: progress.completed,
-                                    total: progress.total,
-                                    kind: match progress.kind {
-                                        digi::DownloadProgressKind::Pages => {
-                                            d4s::app::DownloadProgressKind::Pages
-                                        }
-                                        digi::DownloadProgressKind::Items => {
-                                            d4s::app::DownloadProgressKind::Items
-                                        }
-                                    },
-                                }),
-                            ));
-                        },
+                        move |progress| send_progress(&progress_tx, progress),
                     ),
                 )
                 .await;
@@ -169,8 +157,63 @@ fn execute_command(tx: mpsc::UnboundedSender<RuntimeEvent>, command: AppCommand)
                 }
             });
         }
+        AppCommand::DownloadAllBooks {
+            credentials,
+            books,
+            output_dir,
+        } => {
+            tokio::spawn(async move {
+                let progress_tx = tx.clone();
+                let started_tx = tx.clone();
+                let result = digi::download_books(
+                    &credentials,
+                    &books,
+                    &output_dir,
+                    move |index, total, book| {
+                        let _ =
+                            started_tx.send(RuntimeEvent::Worker(WorkerEvent::BatchBookStarted {
+                                index,
+                                total,
+                                title: book.title.clone(),
+                            }));
+                    },
+                    move |progress| send_progress(&progress_tx, progress),
+                )
+                .await
+                .map(|results| {
+                    let mut summary = BatchDownloadSummary::default();
+                    for result in results {
+                        match result.outcome {
+                            BatchBookOutcome::Downloaded(_) => summary.downloaded += 1,
+                            BatchBookOutcome::Skipped(_) => summary.skipped += 1,
+                            BatchBookOutcome::Failed(error) => {
+                                summary.failed.push((result.title, error))
+                            }
+                        }
+                    }
+                    summary
+                })
+                .map_err(|error| error.to_string());
+                let _ = tx.send(RuntimeEvent::Worker(WorkerEvent::BatchDownloadFinished(
+                    result,
+                )));
+            });
+        }
         AppCommand::Quit => {}
     }
+}
+
+fn send_progress(tx: &mpsc::UnboundedSender<RuntimeEvent>, progress: digi::BookDownloadProgress) {
+    let _ = tx.send(RuntimeEvent::Worker(WorkerEvent::DownloadProgress(
+        DownloadProgressUpdate {
+            completed: progress.completed,
+            total: progress.total,
+            kind: match progress.kind {
+                digi::DownloadProgressKind::Pages => DownloadProgressKind::Pages,
+                digi::DownloadProgressKind::Items => DownloadProgressKind::Items,
+            },
+        },
+    )));
 }
 
 fn spawn_input_thread(tx: mpsc::UnboundedSender<RuntimeEvent>) {
