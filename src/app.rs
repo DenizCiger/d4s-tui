@@ -21,6 +21,11 @@ pub enum AppCommand {
         book: BookshelfItem,
         output_dir: PathBuf,
     },
+    DownloadAllBooks {
+        credentials: Credentials,
+        books: Vec<BookshelfItem>,
+        output_dir: PathBuf,
+    },
     Quit,
 }
 
@@ -50,6 +55,21 @@ pub enum WorkerEvent {
     BookshelfLoaded(Result<Vec<BookshelfItem>, String>),
     DownloadProgress(DownloadProgressUpdate),
     DownloadFinished(Result<PathBuf, String>),
+    BatchBookStarted {
+        index: usize,
+        total: usize,
+        title: String,
+    },
+    BatchDownloadFinished(Result<BatchDownloadSummary, String>),
+}
+
+/// Result of a "download all" run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchDownloadSummary {
+    pub downloaded: usize,
+    pub skipped: usize,
+    /// Title and error message of each book that failed.
+    pub failed: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,8 +154,11 @@ pub struct BookshelfState {
     pub download_in_progress: bool,
     pub active_download_title: String,
     pub download_status: Option<DownloadStatusState>,
+    /// 1-based position of the current book and the book count of a "download all" run.
+    pub batch_position: Option<(usize, usize)>,
     pub download_message: String,
     pub download_message_is_error: bool,
+    pub help_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +171,8 @@ pub struct AppState {
     pub active_credentials: Option<Credentials>,
     pub app_error: String,
     pub secure_storage_notice: String,
+    /// Animation frame counter, advanced by the runtime's timer.
+    pub tick: usize,
 }
 
 impl Default for LoginState {
@@ -173,6 +198,7 @@ impl Default for AppState {
             active_credentials: None,
             app_error: String::new(),
             secure_storage_notice: String::new(),
+            tick: 0,
         }
     }
 }
@@ -184,6 +210,10 @@ impl AppState {
 
     pub fn initial_commands(&mut self) -> Vec<AppCommand> {
         vec![AppCommand::Bootstrap]
+    }
+
+    pub fn on_tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
@@ -207,6 +237,20 @@ impl AppState {
             WorkerEvent::BookshelfLoaded(result) => self.handle_bookshelf_loaded(result),
             WorkerEvent::DownloadProgress(progress) => self.handle_download_progress(progress),
             WorkerEvent::DownloadFinished(result) => self.handle_download_finished(result),
+            WorkerEvent::BatchBookStarted {
+                index,
+                total,
+                title,
+            } => {
+                self.bookshelf.download_in_progress = true;
+                self.bookshelf.batch_position = Some((index + 1, total));
+                self.bookshelf.active_download_title = title;
+                self.bookshelf.download_status = Some(DownloadStatusState::default());
+                Vec::new()
+            }
+            WorkerEvent::BatchDownloadFinished(result) => {
+                self.handle_batch_download_finished(result)
+            }
         }
     }
 
@@ -340,6 +384,48 @@ impl AppState {
         Vec::new()
     }
 
+    fn handle_batch_download_finished(
+        &mut self,
+        result: Result<BatchDownloadSummary, String>,
+    ) -> Vec<AppCommand> {
+        self.bookshelf.download_in_progress = false;
+        self.bookshelf.download_status = None;
+        let total = self
+            .bookshelf
+            .batch_position
+            .take()
+            .map_or(0, |(_, total)| total);
+
+        match result {
+            Ok(summary) => {
+                let mut message = format!(
+                    "Downloaded {} of {total} books to {}",
+                    summary.downloaded, self.bookshelf.download_dir
+                );
+                if summary.skipped > 0 {
+                    message.push_str(&format!(", {} already present", summary.skipped));
+                }
+                if !summary.failed.is_empty() {
+                    let failed = summary
+                        .failed
+                        .iter()
+                        .map(|(title, error)| format!("{title} ({error})"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    message.push_str(&format!(", {} failed: {failed}", summary.failed.len()));
+                }
+                self.bookshelf.download_message = message;
+                self.bookshelf.download_message_is_error = !summary.failed.is_empty();
+            }
+            Err(error) => {
+                self.bookshelf.download_message = error;
+                self.bookshelf.download_message_is_error = true;
+            }
+        }
+
+        Vec::new()
+    }
+
     fn handle_login_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
         if self.login.loading {
             if is_global_quit_key(key) {
@@ -399,6 +485,24 @@ impl AppState {
             return self.handle_bookshelf_search_key(key);
         }
 
+        if self.bookshelf.help_open {
+            if is_global_quit_key(key) {
+                return vec![AppCommand::Quit];
+            }
+            if matches!(
+                key.code,
+                KeyCode::Char('?' | 'q') | KeyCode::Esc | KeyCode::Enter
+            ) {
+                self.bookshelf.help_open = false;
+            }
+            return Vec::new();
+        }
+
+        if key.code == KeyCode::Char('?') {
+            self.bookshelf.help_open = true;
+            return Vec::new();
+        }
+
         if is_bookshelf_quit_key(key) {
             return vec![AppCommand::Quit];
         }
@@ -427,6 +531,10 @@ impl AppState {
 
         if key.code == KeyCode::Char('d') {
             return self.start_selected_book_download();
+        }
+
+        if key.code == KeyCode::Char('a') {
+            return self.start_download_all();
         }
 
         match key.code {
@@ -576,6 +684,46 @@ impl AppState {
         }]
     }
 
+    /// Downloads every book in the current list (respecting an active search filter).
+    fn start_download_all(&mut self) -> Vec<AppCommand> {
+        let Some(credentials) = self.active_credentials.clone() else {
+            self.bookshelf.download_message = "Log in before downloading books.".to_owned();
+            self.bookshelf.download_message_is_error = true;
+            return Vec::new();
+        };
+
+        let books: Vec<BookshelfItem> = self
+            .filtered_bookshelf_items()
+            .into_iter()
+            .cloned()
+            .collect();
+        if books.is_empty() {
+            self.bookshelf.download_message = "There are no books to download.".to_owned();
+            self.bookshelf.download_message_is_error = true;
+            return Vec::new();
+        }
+
+        let output_dir = self.bookshelf.download_dir.trim();
+        if output_dir.is_empty() {
+            self.bookshelf.download_message = "Download folder is required.".to_owned();
+            self.bookshelf.download_message_is_error = true;
+            return Vec::new();
+        }
+
+        self.bookshelf.download_in_progress = true;
+        self.bookshelf.active_download_title = books[0].title.clone();
+        self.bookshelf.batch_position = Some((1, books.len()));
+        self.bookshelf.download_status = Some(DownloadStatusState::default());
+        self.bookshelf.download_message = format!("Starting download of {} books", books.len());
+        self.bookshelf.download_message_is_error = false;
+
+        vec![AppCommand::DownloadAllBooks {
+            credentials,
+            books,
+            output_dir: PathBuf::from(output_dir),
+        }]
+    }
+
     pub fn perform_logout(&mut self) {
         let download_dir = self.bookshelf.download_dir.clone();
         self.active_credentials = None;
@@ -631,7 +779,7 @@ mod tests {
                 username: "reader".to_owned(),
             }),
             saved_password: Some("secret".to_owned()),
-            download_dir: PathBuf::from(r"C:\Downloads"),
+            download_dir: PathBuf::from("Downloads"),
             secure_storage_notice: String::new(),
         }));
 
@@ -643,7 +791,7 @@ mod tests {
             })]
         );
         assert!(state.login.loading);
-        assert_eq!(state.bookshelf.download_dir, r"C:\Downloads");
+        assert_eq!(state.bookshelf.download_dir, "Downloads");
     }
 
     #[test]
@@ -654,7 +802,7 @@ mod tests {
                 username: "reader".to_owned(),
             }),
             saved_password: None,
-            download_dir: PathBuf::from(r"C:\Downloads"),
+            download_dir: PathBuf::from("Downloads"),
             secure_storage_notice: String::new(),
         }));
 
@@ -667,7 +815,7 @@ mod tests {
     fn login_success_moves_to_bookshelf_loading() {
         let mut state = AppState::new();
         state.screen = Screen::Login;
-        state.bookshelf.download_dir = r"C:\Downloads".to_owned();
+        state.bookshelf.download_dir = "Downloads".to_owned();
         state.handle_worker_event(WorkerEvent::LoginFinished(Ok(Credentials {
             username: "reader".to_owned(),
             password: "secret".to_owned(),
@@ -675,7 +823,7 @@ mod tests {
 
         assert_eq!(state.screen, Screen::Bookshelf);
         assert!(state.bookshelf.loading);
-        assert_eq!(state.bookshelf.download_dir, r"C:\Downloads");
+        assert_eq!(state.bookshelf.download_dir, "Downloads");
         assert_eq!(
             state.saved_account,
             Some(SavedAccount {
@@ -703,7 +851,7 @@ mod tests {
             username: "reader".to_owned(),
         });
         state.saved_password = Some("secret".to_owned());
-        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir = "Books".to_owned();
         state.bookshelf.items = vec![BookshelfItem {
             code: "1".to_owned(),
             title: "Book".to_owned(),
@@ -714,7 +862,7 @@ mod tests {
 
         assert_eq!(state.screen, Screen::Login);
         assert!(state.login.username.value.is_empty());
-        assert_eq!(state.bookshelf.download_dir, r"C:\Books");
+        assert_eq!(state.bookshelf.download_dir, "Books");
         assert_eq!(state.saved_password.as_deref(), Some("secret"));
     }
 
@@ -929,27 +1077,27 @@ mod tests {
     fn download_folder_editor_opens_with_current_path() {
         let mut state = AppState::new();
         state.screen = Screen::Bookshelf;
-        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir = "Books".to_owned();
 
         let commands = state.handle_key(key(KeyCode::Char('o')));
 
         assert!(commands.is_empty());
         assert!(state.bookshelf.download_dir_editor_open);
-        assert_eq!(state.bookshelf.download_dir_input.value, r"C:\Books");
+        assert_eq!(state.bookshelf.download_dir_input.value, "Books");
     }
 
     #[test]
     fn download_folder_editor_escape_cancels_changes() {
         let mut state = AppState::new();
         state.screen = Screen::Bookshelf;
-        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir = "Books".to_owned();
         state.bookshelf.download_dir_editor_open = true;
-        state.bookshelf.download_dir_input = TextInputState::from(r"C:\Other".to_owned());
+        state.bookshelf.download_dir_input = TextInputState::from("Other".to_owned());
 
         state.handle_key(key(KeyCode::Esc));
 
         assert!(!state.bookshelf.download_dir_editor_open);
-        assert_eq!(state.bookshelf.download_dir, r"C:\Books");
+        assert_eq!(state.bookshelf.download_dir, "Books");
     }
 
     #[test]
@@ -983,7 +1131,7 @@ mod tests {
             username: "reader".to_owned(),
             password: "secret".to_owned(),
         });
-        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir = "Books".to_owned();
         state.bookshelf.items = vec![BookshelfItem {
             code: "42".to_owned(),
             title: "Rust Reader".to_owned(),
@@ -1004,7 +1152,7 @@ mod tests {
                     title: "Rust Reader".to_owned(),
                     ebook_url: "https://digi4school.at/ebook/42".to_owned(),
                 },
-                output_dir: PathBuf::from(r"C:\Books"),
+                output_dir: PathBuf::from("Books"),
             }]
         );
         assert!(state.bookshelf.download_in_progress);
@@ -1032,7 +1180,7 @@ mod tests {
         );
 
         state.handle_worker_event(WorkerEvent::DownloadFinished(Ok(PathBuf::from(
-            r"C:\Books\Rust Reader.pdf",
+            "Books/Rust Reader.pdf",
         ))));
 
         assert!(!state.bookshelf.download_in_progress);
@@ -1062,7 +1210,7 @@ mod tests {
         );
 
         state.handle_worker_event(WorkerEvent::DownloadFinished(Ok(PathBuf::from(
-            r"C:\Books\Best Shots",
+            "Books/Best Shots",
         ))));
 
         assert!(!state.bookshelf.download_in_progress);
@@ -1079,7 +1227,7 @@ mod tests {
             username: "reader".to_owned(),
             password: "secret".to_owned(),
         });
-        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir = "Books".to_owned();
         state.bookshelf.items = vec![BookshelfItem {
             code: "42".to_owned(),
             title: "Rust Reader".to_owned(),
@@ -1101,5 +1249,122 @@ mod tests {
         let commands = state.handle_key(key_with_modifiers(KeyCode::Char('q'), KeyModifiers::ALT));
 
         assert_eq!(commands, vec![AppCommand::Quit]);
+    }
+
+    fn book(code: &str, title: &str) -> BookshelfItem {
+        BookshelfItem {
+            code: code.to_owned(),
+            title: title.to_owned(),
+            ebook_url: format!("https://digi4school.at/ebook/{code}"),
+        }
+    }
+
+    #[test]
+    fn download_all_key_downloads_filtered_books() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.active_credentials = Some(Credentials {
+            username: "reader".to_owned(),
+            password: "secret".to_owned(),
+        });
+        state.bookshelf.download_dir = "Books".to_owned();
+        state.bookshelf.items = vec![
+            book("1", "Rust Reader"),
+            book("2", "Math 5"),
+            book("3", "Rust Advanced"),
+        ];
+        state.bookshelf.search_input = TextInputState::from("rust".to_owned());
+
+        let commands = state.handle_key(key(KeyCode::Char('a')));
+
+        assert_eq!(
+            commands,
+            vec![AppCommand::DownloadAllBooks {
+                credentials: Credentials {
+                    username: "reader".to_owned(),
+                    password: "secret".to_owned(),
+                },
+                books: vec![book("1", "Rust Reader"), book("3", "Rust Advanced")],
+                output_dir: PathBuf::from("Books"),
+            }]
+        );
+        assert!(state.bookshelf.download_in_progress);
+        assert_eq!(state.bookshelf.batch_position, Some((1, 2)));
+    }
+
+    #[test]
+    fn download_all_without_books_reports_error() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.active_credentials = Some(Credentials {
+            username: "reader".to_owned(),
+            password: "secret".to_owned(),
+        });
+        state.bookshelf.download_dir = "Books".to_owned();
+
+        let commands = state.handle_key(key(KeyCode::Char('a')));
+
+        assert!(commands.is_empty());
+        assert!(!state.bookshelf.download_in_progress);
+        assert!(state.bookshelf.download_message_is_error);
+    }
+
+    #[test]
+    fn batch_events_update_state_and_summarize() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_dir = "Books".to_owned();
+
+        state.handle_worker_event(WorkerEvent::BatchBookStarted {
+            index: 1,
+            total: 3,
+            title: "Math 5".to_owned(),
+        });
+        assert!(state.bookshelf.download_in_progress);
+        assert_eq!(state.bookshelf.batch_position, Some((2, 3)));
+        assert_eq!(state.bookshelf.active_download_title, "Math 5");
+
+        state.handle_worker_event(WorkerEvent::BatchDownloadFinished(Ok(
+            BatchDownloadSummary {
+                downloaded: 1,
+                skipped: 1,
+                failed: vec![("Math 5".to_owned(), "Timed out".to_owned())],
+            },
+        )));
+
+        assert!(!state.bookshelf.download_in_progress);
+        assert!(state.bookshelf.batch_position.is_none());
+        assert!(state.bookshelf.download_message_is_error);
+        let message = &state.bookshelf.download_message;
+        assert!(message.contains("Downloaded 1 of 3 books"), "{message}");
+        assert!(message.contains("1 already present"), "{message}");
+        assert!(message.contains("Math 5 (Timed out)"), "{message}");
+    }
+
+    #[test]
+    fn question_mark_toggles_help_and_blocks_other_keys() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.items = vec![book("1", "Rust Reader"), book("2", "Math 5")];
+
+        state.handle_key(key(KeyCode::Char('?')));
+        assert!(state.bookshelf.help_open);
+
+        assert!(state.handle_key(key(KeyCode::Char('j'))).is_empty());
+        assert_eq!(state.bookshelf.selected, 0);
+
+        assert!(state.handle_key(key(KeyCode::Char('q'))).is_empty());
+        assert!(!state.bookshelf.help_open);
+    }
+
+    #[test]
+    fn help_opens_while_downloading() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_in_progress = true;
+
+        state.handle_key(key(KeyCode::Char('?')));
+
+        assert!(state.bookshelf.help_open);
     }
 }

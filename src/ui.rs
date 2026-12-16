@@ -3,15 +3,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, LineGauge, Paragraph, Wrap};
 
 const BRAND: Color = Color::Cyan;
 const ERROR: Color = Color::Red;
 const SUCCESS: Color = Color::Green;
 const WARNING: Color = Color::Yellow;
 const MUTED: Color = Color::DarkGray;
-const HEADER_BG: Color = Color::Indexed(236);
-const ALT_BG: Color = Color::Indexed(234);
 const SELECT_BG: Color = Color::Indexed(238);
 
 pub fn render(frame: &mut Frame, state: &AppState) {
@@ -102,7 +100,10 @@ fn render_login(frame: &mut Frame, state: &AppState) {
     if state.login.loading {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Logging in and loading your bookshelf...",
+            format!(
+                "{} Logging in and loading your bookshelf...",
+                spinner(state)
+            ),
             Style::default().fg(WARNING),
         )));
     } else {
@@ -116,254 +117,301 @@ fn render_login(frame: &mut Frame, state: &AppState) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner(state: &AppState) -> &'static str {
+    SPINNER[state.tick % SPINNER.len()]
+}
+
+/// Bookshelf shortcuts, grouped for the `?` help popup.
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Navigate",
+        &[
+            ("j / ↓", "next book"),
+            ("k / ↑", "previous book"),
+            ("Home / End", "first / last book"),
+            ("/", "search titles"),
+        ],
+    ),
+    (
+        "Download",
+        &[
+            ("d", "download selected book"),
+            ("a", "download all listed books"),
+            ("o", "change output folder"),
+        ],
+    ),
+    (
+        "General",
+        &[("?", "toggle this help"), ("l", "log out"), ("q", "quit")],
+    ),
+];
+
 fn render_bookshelf(frame: &mut Frame, state: &AppState) {
-    let area = frame.area();
+    let bookshelf = &state.bookshelf;
+    let downloading = bookshelf.download_in_progress;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(6),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(if downloading { 1 } else { 0 }),
+            Constraint::Length(1),
         ])
-        .split(area);
-    let top_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-        .split(chunks[0]);
+        .split(frame.area());
 
+    // Header: app name, account and output folder.
     let account_name = state
         .saved_account
         .as_ref()
         .map(|saved| saved.username.as_str())
         .unwrap_or("not logged in");
-    let active_filter = state.bookshelf.search_input.value.trim();
-    let search_title = if state.bookshelf.search_open {
-        "Search"
-    } else if active_filter.is_empty() {
-        "Search (/)"
+    let output = if bookshelf.download_dir.trim().is_empty() {
+        "not set"
     } else {
-        "Search (filtered)"
-    };
-    let search_line = if state.bookshelf.search_open {
-        format!(
-            "{}  Enter close | Esc clear",
-            render_input_text(
-                &state.bookshelf.search_input.value,
-                state.bookshelf.search_input.cursor,
-            )
-        )
-    } else if active_filter.is_empty() {
-        "Press / to search titles".to_owned()
-    } else {
-        format!("Filter: {active_filter}")
+        bookshelf.download_dir.as_str()
     };
     frame.render_widget(
-        Paragraph::new(search_line)
-            .block(
-                Block::default()
-                    .title(search_title)
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(BRAND)),
-            )
-            .wrap(Wrap { trim: false }),
-        top_chunks[0],
-    );
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    "d4s bookshelf",
-                    Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(account_name, Style::default().fg(Color::White)),
-            ]),
-            Line::from(vec![
-                Span::styled("Output: ", Style::default().fg(BRAND)),
-                Span::raw(if state.bookshelf.download_dir.trim().is_empty() {
-                    "not set"
-                } else {
-                    state.bookshelf.download_dir.as_str()
-                }),
-            ]),
-        ])
-        .block(Block::default().borders(Borders::ALL)),
-        top_chunks[1],
-    );
-
-    let body_block = Block::default()
-        .title("Books")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BRAND));
-    let inner = body_block.inner(chunks[1]);
-    frame.render_widget(body_block, chunks[1]);
-    let filtered_items = state.filtered_bookshelf_items();
-
-    if state.bookshelf.loading {
-        frame.render_widget(
-            Paragraph::new("Loading bookshelf...")
-                .style(Style::default().fg(WARNING))
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-    } else if !state.bookshelf.error.is_empty() {
-        frame.render_widget(
-            Paragraph::new(state.bookshelf.error.clone())
-                .style(Style::default().fg(ERROR))
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-    } else if state.bookshelf.items.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No ebooks were returned for this account.")
-                .style(Style::default().fg(MUTED)),
-            inner,
-        );
-    } else if filtered_items.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No books match current filter.")
-                .style(Style::default().fg(WARNING))
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-    } else {
-        let row_content_width = usize::from(inner.width).max(24);
-        let prefix_width = 2usize;
-        let title_col_width = row_content_width.saturating_sub(prefix_width);
-        let list_rows = usize::from(inner.height).saturating_sub(2).max(1);
-        let visible_start = std::cmp::min(
-            state
-                .bookshelf
-                .selected
-                .saturating_sub(list_rows.saturating_div(2)),
-            filtered_items.len().saturating_sub(list_rows),
-        );
-        let visible_end = (visible_start + list_rows).min(filtered_items.len());
-        let hidden_above = visible_start;
-        let hidden_below = filtered_items.len().saturating_sub(visible_end);
-        let mut lines = Vec::new();
-        lines.push(Line::from(vec![
-            styled_cell("  ", Some(HEADER_BG), Some(MUTED), false),
-            styled_cell(
-                &fit_text("Title", title_col_width),
-                Some(HEADER_BG),
-                Some(MUTED),
-                true,
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " d4s ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(BRAND)
+                    .add_modifier(Modifier::BOLD),
             ),
-        ]));
+            Span::raw(" "),
+            Span::styled(account_name, Style::default().fg(Color::White)),
+            Span::styled("  →  ", Style::default().fg(MUTED)),
+            Span::styled(output, Style::default().fg(MUTED)),
+        ])),
+        chunks[0],
+    );
 
-        for (index, item) in filtered_items
-            .iter()
-            .enumerate()
-            .skip(visible_start)
-            .take(visible_end.saturating_sub(visible_start))
-        {
-            let is_selected = index == state.bookshelf.selected;
-            let row_bg = if is_selected {
-                Some(SELECT_BG)
-            } else if index % 2 == 1 {
-                Some(ALT_BG)
-            } else {
-                None
-            };
-            let row_fg = if is_selected {
-                Some(Color::White)
-            } else {
-                None
-            };
-            lines.push(Line::from(vec![
-                styled_cell(
-                    if is_selected { "> " } else { "  " },
-                    row_bg,
-                    Some(if is_selected { BRAND } else { MUTED }),
-                    is_selected,
-                ),
-                styled_cell(
-                    &fit_text(&item.title, title_col_width),
-                    row_bg,
-                    row_fg,
-                    is_selected,
-                ),
-            ]));
-        }
+    render_book_list(frame, state, chunks[1]);
 
-        while lines.len() < usize::from(inner.height).saturating_sub(1) {
-            lines.push(Line::from(""));
-        }
-
-        let mut status_parts = vec![format!(
-            "{}/{} selected",
-            state.bookshelf.selected + 1,
-            filtered_items.len()
-        )];
-        if hidden_above > 0 {
-            status_parts.push(format!("^ {hidden_above} above"));
-        }
-        if hidden_below > 0 {
-            status_parts.push(format!("v {hidden_below} below"));
-        }
-        if hidden_above == 0 && hidden_below == 0 {
-            status_parts.push("All books visible".to_owned());
-        }
-        if !active_filter.is_empty() {
-            status_parts.push(format!("filter: {active_filter}"));
-        }
-        lines.push(Line::from(Span::styled(
-            fit_text(&status_parts.join(" | "), usize::from(inner.width)),
-            Style::default().fg(MUTED),
-        )));
-
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if downloading {
+        let progress = bookshelf.download_status.clone().unwrap_or_default();
+        let ratio = if progress.total == 0 {
+            0.0
+        } else {
+            (progress.completed as f64 / progress.total as f64).clamp(0.0, 1.0)
+        };
+        frame.render_widget(
+            LineGauge::default()
+                .filled_style(Style::default().fg(BRAND))
+                .unfilled_style(Style::default().fg(MUTED))
+                .ratio(ratio),
+            chunks[2],
+        );
     }
 
-    let selected_line = state
-        .selected_book()
-        .map(|book| format!("Selected: {} [{}]", book.title, book.code))
-        .unwrap_or_else(|| "No book selected".to_owned());
-    let controls_line = "Up/Down or j/k move | Home/End jump | / search | d download | o output folder | l logout | q quit";
-    let output_line = if state.bookshelf.download_dir.trim().is_empty() {
-        "Download folder: not set".to_owned()
-    } else {
-        format!("Download folder: {}", state.bookshelf.download_dir)
-    };
-    let download_line = if state.bookshelf.download_in_progress {
-        let progress = state.bookshelf.download_status.clone().unwrap_or_default();
-        let unit = match progress.kind {
-            crate::app::DownloadProgressKind::Pages => "pages",
-            crate::app::DownloadProgressKind::Items => "items",
-        };
-        format!(
-            "Downloading {}: {}/{} {}",
-            state.bookshelf.active_download_title, progress.completed, progress.total, unit
-        )
-    } else if state.bookshelf.download_message.is_empty() {
-        "Press d to download the selected book.".to_owned()
-    } else {
-        state.bookshelf.download_message.clone()
-    };
-    let download_style = if state.bookshelf.download_in_progress {
-        Style::default().fg(WARNING)
-    } else if state.bookshelf.download_message_is_error {
-        Style::default().fg(ERROR)
-    } else {
-        Style::default().fg(SUCCESS)
-    };
-    let footer = vec![
-        Line::from(controls_line),
-        Line::from(selected_line),
-        Line::from(output_line),
-        Line::from(Span::styled(download_line, download_style)),
-    ];
-    frame.render_widget(
-        Paragraph::new(footer)
-            .block(Block::default().borders(Borders::ALL))
-            .wrap(Wrap { trim: false }),
-        chunks[2],
-    );
+    render_status_bar(frame, state, chunks[3]);
 
-    if state.bookshelf.download_dir_editor_open {
+    if bookshelf.download_dir_editor_open {
         render_download_dir_editor(frame, state);
     }
+    if bookshelf.help_open {
+        render_help(frame);
+    }
+}
+
+fn render_book_list(frame: &mut Frame, state: &AppState, area: Rect) {
+    let bookshelf = &state.bookshelf;
+    let filtered_items = state.filtered_bookshelf_items();
+    let active_filter = bookshelf.search_input.value.trim();
+
+    let mut title = vec![Span::styled(" Books ", Style::default().fg(BRAND))];
+    if !bookshelf.items.is_empty() {
+        let count = if active_filter.is_empty() {
+            format!("({}) ", bookshelf.items.len())
+        } else {
+            format!("({}/{}) ", filtered_items.len(), bookshelf.items.len())
+        };
+        title.push(Span::styled(count, Style::default().fg(MUTED)));
+    }
+    if bookshelf.search_open {
+        title.push(Span::styled(
+            format!(
+                "/{} ",
+                render_input_text(&bookshelf.search_input.value, bookshelf.search_input.cursor)
+            ),
+            Style::default().fg(WARNING),
+        ));
+    } else if !active_filter.is_empty() {
+        title.push(Span::styled(
+            format!("filter: {active_filter} "),
+            Style::default().fg(WARNING),
+        ));
+    }
+
+    let block = Block::default()
+        .title(Line::from(title))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(MUTED));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let notice = if state.bookshelf.loading {
+        Some((format!("{} Loading bookshelf...", spinner(state)), WARNING))
+    } else if !bookshelf.error.is_empty() {
+        Some((bookshelf.error.clone(), ERROR))
+    } else if bookshelf.items.is_empty() {
+        Some((
+            "No ebooks were returned for this account.".to_owned(),
+            MUTED,
+        ))
+    } else if filtered_items.is_empty() {
+        Some(("No books match the current filter.".to_owned(), WARNING))
+    } else {
+        None
+    };
+    if let Some((text, color)) = notice {
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().fg(color))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let width = usize::from(inner.width);
+    let rows = usize::from(inner.height).max(1);
+    let visible_start = bookshelf
+        .selected
+        .saturating_sub(rows / 2)
+        .min(filtered_items.len().saturating_sub(rows));
+    let lines = filtered_items
+        .iter()
+        .enumerate()
+        .skip(visible_start)
+        .take(rows)
+        .map(|(index, item)| {
+            let selected = index == bookshelf.selected;
+            let style = if selected {
+                Style::default()
+                    .bg(SELECT_BG)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(
+                    if selected { "▌ " } else { "  " },
+                    style.fg(if selected { BRAND } else { MUTED }),
+                ),
+                Span::styled(fit_text(&item.title, width.saturating_sub(2)), style),
+            ])
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_status_bar(frame: &mut Frame, state: &AppState, area: Rect) {
+    let bookshelf = &state.bookshelf;
+    let (text, color) = if bookshelf.download_in_progress {
+        let progress = bookshelf.download_status.clone().unwrap_or_default();
+        let batch = bookshelf
+            .batch_position
+            .map(|(current, total)| format!("[{current}/{total}] "))
+            .unwrap_or_default();
+        let detail = if progress.total == 0 {
+            "preparing...".to_owned()
+        } else {
+            let unit = match progress.kind {
+                crate::app::DownloadProgressKind::Pages => "pages",
+                crate::app::DownloadProgressKind::Items => "items",
+            };
+            format!("{}/{} {unit}", progress.completed, progress.total)
+        };
+        (
+            format!(
+                "{} {batch}Downloading {}: {detail}",
+                spinner(state),
+                bookshelf.active_download_title
+            ),
+            WARNING,
+        )
+    } else if !bookshelf.download_message.is_empty() {
+        (
+            bookshelf.download_message.clone(),
+            if bookshelf.download_message_is_error {
+                ERROR
+            } else {
+                SUCCESS
+            },
+        )
+    } else {
+        (String::new(), MUTED)
+    };
+
+    let hint = " ? shortcuts ";
+    let hint_width = hint.chars().count();
+    let text_width = usize::from(area.width).saturating_sub(hint_width + 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                fit_text(&format!(" {text}"), text_width),
+                Style::default().fg(color),
+            ),
+            Span::raw(" "),
+            Span::styled(hint, Style::default().fg(Color::Black).bg(MUTED)),
+        ])),
+        area,
+    );
+}
+
+fn render_help(frame: &mut Frame) {
+    let key_width = SHORTCUTS
+        .iter()
+        .flat_map(|(_, keys)| keys.iter())
+        .map(|(key, _)| key.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for (group, keys) in SHORTCUTS {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            *group,
+            Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
+        )));
+        for (key, description) in *keys {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {key:>key_width$}  "),
+                    Style::default().fg(WARNING),
+                ),
+                Span::raw(*description),
+            ]));
+        }
+    }
+
+    let height = (lines.len() as u16 + 2).min(frame.area().height);
+    let width = 44.min(frame.area().width);
+    let area = Rect {
+        x: frame.area().width.saturating_sub(width) / 2,
+        y: frame.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" Shortcuts ")
+                .title_bottom(Line::from(" ? / Esc close ").right_aligned())
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BRAND)),
+        ),
+        area,
+    );
 }
 
 fn login_field_line(label: &str, value: &str, placeholder: &str, focused: bool) -> Line<'static> {
@@ -399,20 +447,6 @@ fn fit_text(value: &str, width: usize) -> String {
     let mut truncated = value.chars().take(width - 3).collect::<String>();
     truncated.push_str("...");
     truncated
-}
-
-fn styled_cell(text: &str, bg: Option<Color>, fg: Option<Color>, bold: bool) -> Span<'static> {
-    let mut style = Style::default();
-    if let Some(bg) = bg {
-        style = style.bg(bg);
-    }
-    if let Some(fg) = fg {
-        style = style.fg(fg);
-    }
-    if bold {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    Span::styled(text.to_owned(), style)
 }
 
 fn render_input_text(value: &str, cursor: usize) -> String {
@@ -528,18 +562,18 @@ mod tests {
             search_input: TextInputState::default(),
             loading: false,
             error: String::new(),
-            download_dir: r"C:\Books".to_owned(),
-            download_dir_input: TextInputState::from(r"C:\Books".to_owned()),
+            download_dir: "Books".to_owned(),
+            download_dir_input: TextInputState::from("Books".to_owned()),
             ..BookshelfState::default()
         };
 
         let text = render_text(&state);
         assert!(text.contains("Rust Reader"));
-        assert!(text.contains("Title"));
-        assert!(text.contains("/ search"));
-        assert!(text.contains("d download"));
-        assert!(text.contains("Download folder:"));
-        assert!(text.contains("d4s bookshelf"));
+        assert!(text.contains("Books (1)"));
+        assert!(text.contains("? shortcuts"));
+        assert!(text.contains("Books"));
+        assert!(text.contains("reader"));
+        assert!(!text.contains("d download"));
         assert!(!text.contains("url:"));
         assert!(!text.contains("code: 7"));
     }
@@ -548,9 +582,9 @@ mod tests {
     fn bookshelf_screen_renders_download_progress_and_folder_editor() {
         let mut state = AppState::new();
         state.screen = Screen::Bookshelf;
-        state.bookshelf.download_dir = r"C:\Books".to_owned();
+        state.bookshelf.download_dir = "Books".to_owned();
         state.bookshelf.download_dir_editor_open = true;
-        state.bookshelf.download_dir_input = TextInputState::from(r"C:\Books".to_owned());
+        state.bookshelf.download_dir_input = TextInputState::from("Books".to_owned());
         state.bookshelf.download_in_progress = true;
         state.bookshelf.active_download_title = "Rust Reader".to_owned();
         state.bookshelf.download_status = Some(crate::app::DownloadStatusState {
@@ -597,8 +631,7 @@ mod tests {
 
         let text = render_text(&state);
 
-        assert!(text.contains("ru_  Enter close | Esc clear"));
-        assert!(text.contains("Enter close | Esc clear"));
+        assert!(text.contains("/ru_"));
     }
 
     #[test]
@@ -614,8 +647,8 @@ mod tests {
 
         let text = render_text(&state);
 
-        assert!(text.contains("Filter: rust"));
-        assert!(text.contains("Search (filtered)"));
+        assert!(text.contains("filter: rust"));
+        assert!(text.contains("(1/1)"));
     }
 
     #[test]
@@ -663,5 +696,32 @@ mod tests {
 
         let text = render_text(&state);
         assert!(text.contains("Logging in and loading your bookshelf"));
+    }
+
+    #[test]
+    fn help_popup_lists_shortcuts() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.help_open = true;
+
+        let text = render_text(&state);
+
+        assert!(text.contains("Shortcuts"));
+        assert!(text.contains("download all listed books"));
+        assert!(text.contains("change output folder"));
+    }
+
+    #[test]
+    fn batch_download_shows_position_and_preparing_state() {
+        let mut state = AppState::new();
+        state.screen = Screen::Bookshelf;
+        state.bookshelf.download_in_progress = true;
+        state.bookshelf.batch_position = Some((1, 12));
+        state.bookshelf.active_download_title = "Math 5".to_owned();
+        state.bookshelf.download_status = Some(crate::app::DownloadStatusState::default());
+
+        let text = render_text(&state);
+
+        assert!(text.contains("[1/12] Downloading Math 5: preparing..."));
     }
 }

@@ -54,6 +54,24 @@ pub enum DownloadProgressKind {
     Items,
 }
 
+/// What happened to one book of a "download all" run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchBookOutcome {
+    Downloaded(PathBuf),
+    /// The book's PDF already existed in the output folder.
+    Skipped(PathBuf),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchBookResult {
+    pub title: String,
+    pub outcome: BatchBookOutcome,
+}
+
+/// Longest time a single book of a "download all" run may take.
+const BATCH_BOOK_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[async_trait]
 pub trait DigiClient: Send + Sync {
     async fn login_and_fetch_bookshelf(
@@ -197,6 +215,25 @@ where
         .await
 }
 
+/// Downloads every book in `books` with a single login. A failing book does not stop
+/// the run; only a failed login or browser launch returns an error.
+/// `on_book_started(index, total, book)` is called before each book.
+pub async fn download_books<S, F>(
+    credentials: &Credentials,
+    books: &[BookshelfItem],
+    output_dir: &Path,
+    on_book_started: S,
+    on_progress: F,
+) -> Result<Vec<BatchBookResult>, DigiError>
+where
+    S: Fn(usize, usize, &BookshelfItem) + Send + Sync,
+    F: Fn(BookDownloadProgress) + Send + Sync,
+{
+    BrowserDigiClient
+        .download_books(credentials, books, output_dir, on_book_started, on_progress)
+        .await
+}
+
 fn normalize_bookshelf_items(items: Vec<BookshelfItem>) -> Vec<BookshelfItem> {
     items
         .into_iter()
@@ -318,6 +355,52 @@ impl BrowserDigiClient {
             .await;
         session.shutdown().await;
         result
+    }
+
+    async fn download_books<S, F>(
+        &self,
+        credentials: &Credentials,
+        books: &[BookshelfItem],
+        output_dir: &Path,
+        on_book_started: S,
+        on_progress: F,
+    ) -> Result<Vec<BatchBookResult>, DigiError>
+    where
+        S: Fn(usize, usize, &BookshelfItem) + Send + Sync,
+        F: Fn(BookDownloadProgress) + Send + Sync,
+    {
+        let session = AuthenticatedBrowser::open(credentials).await?;
+        let mut results = Vec::with_capacity(books.len());
+
+        for (index, book) in books.iter().enumerate() {
+            on_book_started(index, books.len(), book);
+
+            let existing = output_dir.join(sanitized_book_filename(&book.title, &book.code));
+            let outcome = if existing.is_file() {
+                write_debug_log(&format!("Skipping existing {}", existing.display()));
+                BatchBookOutcome::Skipped(existing)
+            } else {
+                let download = self.download_book_with_session(
+                    &session.browser,
+                    book,
+                    output_dir,
+                    &on_progress,
+                );
+                match timeout(BATCH_BOOK_TIMEOUT, download).await {
+                    Ok(Ok(path)) => BatchBookOutcome::Downloaded(path),
+                    Ok(Err(error)) => BatchBookOutcome::Failed(error.to_string()),
+                    Err(_) => BatchBookOutcome::Failed("Timed out".to_owned()),
+                }
+            };
+
+            results.push(BatchBookResult {
+                title: book.title.clone(),
+                outcome,
+            });
+        }
+
+        session.shutdown().await;
+        Ok(results)
     }
 
     async fn download_book_with_session<F>(
@@ -878,30 +961,101 @@ impl AuthenticatedBrowser {
     }
 }
 
-fn browser_candidates() -> Vec<PathBuf> {
+/// Executable names of Chromium-based browsers, looked up on `PATH` like `which`.
+const BROWSER_NAMES: &[&str] = &[
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "chrome",
+    "brave",
+    "brave-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "msedge",
+    "vivaldi",
+    "opera",
+];
+
+/// Returns the first executable named `name` in a `PATH` directory, like `which`.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let file_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(&file_name))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+pub fn browser_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
     if let Some(path) = std::env::var_os("D4S_BROWSER") {
         let path = PathBuf::from(path);
         if path.exists() {
             candidates.push(path);
+        } else if let Some(found) = path.to_str().and_then(find_in_path) {
+            candidates.push(found);
         }
     }
 
-    if cfg!(windows) {
+    for name in BROWSER_NAMES {
+        if let Some(path) = find_in_path(name)
+            && !candidates.contains(&path)
+        {
+            candidates.push(path);
+        }
+    }
+
+    if cfg!(target_os = "macos") {
         candidates.extend(
             [
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-                r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             ]
             .into_iter()
             .map(PathBuf::from)
             .filter(|path| path.exists()),
         );
+    }
+
+    if cfg!(windows) {
+        // Install roots come from the environment so other drives and per-user
+        // installs (%LOCALAPPDATA%) are found too.
+        let roots = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from);
+        for root in roots {
+            for relative in [
+                r"Google\Chrome\Application\chrome.exe",
+                r"Chromium\Application\chrome.exe",
+                r"Microsoft\Edge\Application\msedge.exe",
+                r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            ] {
+                let path = root.join(relative);
+                if path.is_file() && !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+        }
     }
 
     candidates
@@ -1591,12 +1745,9 @@ mod tests {
 
     #[test]
     fn launch_profile_dir_is_unique_per_attempt() {
-        let first = launch_profile_dir(Path::new(
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        ));
-        let second = launch_profile_dir(Path::new(
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        ));
+        let executable = Path::new("browsers").join("chrome");
+        let first = launch_profile_dir(&executable);
+        let second = launch_profile_dir(&executable);
 
         assert_ne!(first, second);
         assert!(
@@ -1626,15 +1777,13 @@ mod tests {
 
     #[test]
     fn archive_path_helpers_keep_plain_ebook_and_archive_layouts() {
-        let output = Path::new(r"C:\Books");
-
         assert_eq!(
-            output.join(sanitized_book_filename("Rust Reader", "42")),
-            PathBuf::from(r"C:\Books\Rust Reader.pdf")
+            sanitized_book_filename("Rust Reader", "42"),
+            "Rust Reader.pdf"
         );
         assert_eq!(
-            output.join(sanitized_path_segment("Best Shots: Audio?", "42")),
-            PathBuf::from(r"C:\Books\Best Shots Audio")
+            sanitized_path_segment("Best Shots: Audio?", "42"),
+            "Best Shots Audio"
         );
     }
 

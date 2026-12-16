@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn saves_and_loads_download_dir() {
         with_temp_config_dir(|| {
-            let download_dir = PathBuf::from(r"C:\Books");
+            let download_dir = PathBuf::from("Books");
 
             save_download_dir(&download_dir).unwrap();
 
